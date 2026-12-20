@@ -108,8 +108,8 @@ $interactiveOnlyCond = New-Object System.Windows.Automation.AndCondition(
 [Console]::Out.Flush()
 
 while ($null -ne ($line = [Console]::In.ReadLine())) {
-  $parts = $line.Split('|', 4)
-  if ($parts.Length -lt 3) {
+  $parts = $line.Split('|', 5)
+  if ($parts.Length -lt 4) {
     [Console]::Out.WriteLine("[]")
     [Console]::Out.Flush()
     continue
@@ -117,8 +117,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   $hwndVal = [Int64]$parts[0]
   $maxElems = [int]$parts[1]
   $interactiveFlag = ($parts[2] -eq '1')
+  $scanBudget = [int]$parts[3]
+  if ($scanBudget -le 0) { $scanBudget = 2500 }
   $queryLower = ""
-  if ($parts.Length -ge 4) { $queryLower = $parts[3].Trim().ToLowerInvariant() }
+  if ($parts.Length -ge 5) { $queryLower = $parts[4].Trim().ToLowerInvariant() }
   try {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($hwndVal))
     if ($null -eq $root) {
@@ -134,7 +136,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $scope.Dispose()
     }
     $results = New-Object System.Collections.ArrayList
-    $count = $found.Count
+    $count = [math]::Min($found.Count, $scanBudget)
     for ($i = 0; $i -lt $count -and $results.Count -lt $maxElems; $i++) {
       $el = $found.Item($i)
       $rect = $el.Cached.BoundingRectangle
@@ -249,7 +251,7 @@ func (w *uiaWorker) resetLocked() {
 	w.stdout = nil
 }
 
-func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, interactiveOnly bool, filterQuery string) ([]UIElement, error) {
+func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, interactiveOnly bool, elementBudget int, filterQuery string) ([]UIElement, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -261,15 +263,18 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 	if interactiveOnly {
 		interFlag = 1
 	}
+	if elementBudget <= 0 {
+		elementBudget = 2500
+	}
 	cleanQuery := strings.NewReplacer("\r", " ", "\n", " ", "|", " ").Replace(strings.TrimSpace(filterQuery))
 
-	if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%s\n", hwnd, maxElements, interFlag, cleanQuery); err != nil {
+	if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%d|%s\n", hwnd, maxElements, interFlag, elementBudget, cleanQuery); err != nil {
 		// Retry once on broken pipe.
 		w.resetLocked()
 		if err := w.ensureStartedLocked(); err != nil {
 			return nil, err
 		}
-		if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%s\n", hwnd, maxElements, interFlag, cleanQuery); err != nil {
+		if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%d|%s\n", hwnd, maxElements, interFlag, elementBudget, cleanQuery); err != nil {
 			return nil, err
 		}
 	}
@@ -350,7 +355,7 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 	}
 	winTitle := getWindowTitle(hwnd)
 
-	elems, err := globalUIA.query(ctx, uint64(hwnd), maxElements, opts.InteractiveOnly, opts.Query)
+	elems, err := globalUIA.query(ctx, uint64(hwnd), maxElements, opts.InteractiveOnly, opts.ElementBudget, opts.Query)
 	if err != nil {
 		return nil, winTitle, err
 	}
@@ -360,7 +365,7 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 // Notify displays a native Windows toast notification.
 func (b *windowsBackend) Notify(ctx context.Context, title, message string) error {
 	if strings.TrimSpace(title) == "" {
-		title = "PC Control (gemini-pc-mcp)"
+		title = "Harmony MCP"
 	}
 	esc := func(s string) string {
 		s = strings.ReplaceAll(s, "&", "&amp;")

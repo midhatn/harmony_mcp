@@ -6,18 +6,21 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
 // Register adds system information, clipboard, notification, media, power tools, and read-only MCP resources.
+// In headless mode, desktop-only tools (clipboard, notifications, media, power) are omitted.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerSystemInfo(srv, deps)
-	registerClipboardGet(srv, deps)
-	registerClipboardSet(srv, deps)
-	registerNotify(srv, deps)
-	registerMediaControl(srv, deps)
-	registerSystemPower(srv, deps)
+	if !deps.Headless {
+		registerClipboardGet(srv, deps)
+		registerClipboardSet(srv, deps)
+		registerNotify(srv, deps)
+		registerMediaControl(srv, deps)
+		registerSystemPower(srv, deps)
+	}
 	registerResources(srv, deps)
 }
 
@@ -213,6 +216,10 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 			},
 		}, nil
 	})
+
+	if deps.Headless {
+		return
+	}
 
 	srv.AddResource(&mcp.Resource{
 		URI:         "host://clipboard/text",

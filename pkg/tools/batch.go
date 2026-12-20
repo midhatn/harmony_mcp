@@ -93,7 +93,7 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 	out := batchOutput{Results: make([]batchCallResult, 0, len(in.Calls))}
 	var images []mcp.Content
 
-	for _, call := range in.Calls {
+	for i, call := range in.Calls {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -101,6 +101,7 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 		}
 
 		name := strings.TrimSpace(call.Tool)
+		ReportProgress(ctx, float64(i+1), float64(len(in.Calls)), fmt.Sprintf("Step %d/%d: %s", i+1, len(in.Calls), name))
 
 		res, found, err := reg.invoke(ctx, name, call.Args, readOnlyOnly)
 		if !found {

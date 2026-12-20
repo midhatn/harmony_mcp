@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,35 +14,56 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/fs"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/gui"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/shell"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/system"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/window"
+	"github.com/midhatn/harmony_mcp/internal/auth"
+	"github.com/midhatn/harmony_mcp/internal/hub"
+	"github.com/midhatn/harmony_mcp/internal/lan"
+	"github.com/midhatn/harmony_mcp/internal/policy"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/pkg/tools/fs"
+	"github.com/midhatn/harmony_mcp/pkg/tools/gui"
+	"github.com/midhatn/harmony_mcp/pkg/tools/shell"
+	"github.com/midhatn/harmony_mcp/pkg/tools/system"
+	"github.com/midhatn/harmony_mcp/pkg/tools/window"
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "0.1.0-dev"
+var Version = "0.2.0-dev"
 
-// NewMCPServer constructs the MCP server and registers all tool packs and resources.
-func NewMCPServer(deps tools.Dependencies) *mcp.Server {
+// HTTPOptions configures LAN/Tailnet host allowlisting, QR pairing metadata, Control SSE, and embedded Hub routes.
+type HTTPOptions struct {
+	AllowLAN       bool
+	AllowTailnet   bool
+	Stateful       bool
+	LANURL         string
+	TailscaleURL   string
+	TLSFingerprint string
+	Handle         string
+	Headless       bool
+	Hub            *hub.Manager
+	Events         *EventBroker
+	Tracker        *tools.ExecutionTracker
+	OnCancelAll    func()
+}
+
+// NewMCPServer constructs the MCP server and registers all tool packs, resources, and optional Hub meta-router.
+func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 	if deps.Registry == nil {
 		deps.Registry = tools.NewRegistry()
 	}
+	desc := "Zero-cloud Harmony MCP server for shell, files, mobile-VLM screen vision (Set-of-Mark + dHash dedup), UI automation, mouse/keyboard, window management, and embedded stdio MCP Hub."
+	if deps.Headless {
+		desc = "Headless Harmony MCP server for shell, interactive terminals, process management, filesystem operations, system info, and embedded stdio MCP Hub."
+	}
+
 	srv := mcp.NewServer(&mcp.Implementation{
-		Name:        "gemini-pc-mcp",
-		Title:       "PC Control",
-		Description: "Full-control Windows Computer-Use MCP server for shell, files, screen vision, UI automation, mouse/keyboard, and window management.",
+		Name:        "harmony-mcp",
+		Title:       "Harmony MCP",
+		Description: desc,
 		Version:     Version,
-		WebsiteURL:  "https://github.com/Waddah0-0/gemini-pc-mcp",
+		WebsiteURL:  "https://github.com/midhatn/harmony_mcp",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Full-control host computer MCP server. Provides shell execution & interactive sessions, process management, filesystem read/write/edit/search/manage, DPI-aware screen vision, mouse/keyboard input, gui_batch multi-step automation (prefer gui_batch with capture_after=true for multi-click/type workflows), batch_read for combining read-only calls without prompts and batch for combining write/mixed calls in one turn (saves quota and roundtrips), fast Windows UI Automation inspection, window/app management, clipboard, notifications, and media control.",
-		// Tools and resources are static for the lifetime of the server, so clients that support
-		// MCP list caching can avoid refetching them while the daemon runs.
+		Instructions: "Harmony MCP host server. Provides shell execution & interactive sessions (with live progress and Job Object cleanup), process management, filesystem read/write/edit/search/manage, batch_read/batch turn-collapsing meta-tools, and optional embedded stdio MCP Hub (hub_list_servers, hub_search_tools, hub_call). On desktop hosts also provides mobile-VLM screen_capture (target_tokens, som=true, skip_if_unchanged=true, zoom_som_id), ui_inspect (format=compact), ui_click (som_id), mouse/keyboard input, gui_batch (som_click), window/app management, clipboard, notifications, and media control.",
 		SetCacheable: func(_ context.Context, req mcp.Request, c *mcp.Cacheable) {
 			switch req.(type) {
 			case *mcp.ListToolsRequest, *mcp.ListResourcesRequest, *mcp.ListResourceTemplatesRequest:
@@ -54,54 +76,150 @@ func NewMCPServer(deps tools.Dependencies) *mcp.Server {
 	tools.RegisterBatch(srv, deps)
 	shell.Register(srv, deps)
 	fs.Register(srv, deps)
-	gui.Register(srv, deps)
-	window.Register(srv, deps)
+	if !deps.Headless {
+		gui.Register(srv, deps)
+		window.Register(srv, deps)
+	}
 	system.Register(srv, deps)
+	if len(hubMgr) > 0 && hubMgr[0] != nil {
+		hub.RegisterMetaTools(srv, deps, hubMgr[0])
+	}
 	return srv
 }
 
-// RunStdio serves the MCP protocol over stdin/stdout for local clients (Gemini CLI, Claude Desktop, Cursor).
+// RunStdio serves the MCP protocol over stdin/stdout for local clients (Gemini CLI, Claude Desktop, Cursor, Antigravity).
 func RunStdio(ctx context.Context, srv *mcp.Server) error {
 	return srv.Run(ctx, &mcp.StdioTransport{})
 }
 
-// NewHTTPHandler builds the full HTTP router combining OAuth 2.1, Streamable HTTP /mcp, and local-only /ui.
+// NewHTTPHandler builds the HTTP router with default fail-closed localhost host allowlist.
 func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine) http.Handler {
-	mux := http.NewServeMux()
+	return NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, HTTPOptions{})
+}
 
-	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery endpoints.
+// NewHTTPHandlerWithOptions builds the full HTTP router combining OAuth 2.1 + /oauth/pair,
+// Streamable HTTP /mcp, per-server Hub routes /mcp/s/{name}, Bearer Control SSE + control API, and loopback /ui.
+func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine, opts HTTPOptions) http.Handler {
+	mux := http.NewServeMux()
+	if opts.Events == nil {
+		opts.Events = NewEventBroker()
+	}
+
+	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery + POST /oauth/pair.
 	authSrv.RegisterRoutes(mux)
 
 	// 2. Streamable HTTP MCP endpoint protected by OAuth 2.1 Bearer verification + strict Host allowlist.
-	// DisableLocalhostProtection is set because tunnels (ngrok/cloudflared/tailscale/serveo) deliver
-	// requests over loopback with the public tunnel Host header; allowedHostMiddleware enforces
-	// DNS-rebinding protection against the configured public URL host and loopback hosts.
 	mcpHandler := mcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *mcp.Server {
 			return mcpSrv
 		},
 		&mcp.StreamableHTTPOptions{
-			Stateless:                  true,
+			Stateless:                  !opts.Stateful,
 			DisableLocalhostProtection: true,
 		},
 	)
-	mux.Handle("/mcp", allowedHostMiddleware(authSrv, authSrv.RequireBearerMiddleware(mcpHandler)))
+	mux.Handle("/mcp", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(mcpHandler)))
 
-	// 3. Health check and icon/favicon routes.
+	// 3. Per-server embedded stdio MCP Hub routes (/mcp/s/{name}), Bearer + Host protected.
+	if opts.Hub != nil {
+		mux.Handle("/mcp/s/", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(opts.Hub)))
+	}
+
+	// 4. Bearer-authenticated Control SSE + remote kill-switch / cancel_all + Hub server listing.
+	mux.Handle("/api/v1/events", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opts.Events.ServeSSE(w, r, pol, opts.Tracker)
+	}))))
+
+	mux.Handle("/api/v1/control", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(req.Action))
+		w.Header().Set("Content-Type", "application/json")
+		switch action {
+		case "cancel_all":
+			cancelled := opts.Tracker.CancelAll()
+			if opts.OnCancelAll != nil {
+				opts.OnCancelAll()
+			}
+			opts.Events.PublishCancelledAll(cancelled)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":         "ok",
+				"action":         "cancel_all",
+				"cancelled_jobs": cancelled,
+			})
+		case "pause":
+			pol.SetPaused(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "ok",
+				"action": "pause",
+				"paused": pol.Paused(),
+			})
+		case "resume":
+			pol.SetPaused(false)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "ok",
+				"action": "resume",
+				"paused": pol.Paused(),
+			})
+		default:
+			http.Error(w, "unsupported action: must be cancel_all, pause, or resume", http.StatusBadRequest)
+		}
+	}))))
+
+	mux.Handle("/api/v1/hub/servers", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var servers []hub.ServerStatus
+		if opts.Hub != nil {
+			servers = opts.Hub.ListServers()
+		}
+		if servers == nil {
+			servers = []hub.ServerStatus{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"servers": servers})
+	}))))
+
+	// 5. Health check and icon/favicon routes.
 	registerIconRoutes(mux)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "ok",
-			"version": Version,
-			"paused":  pol.Paused(),
+			"status":   "ok",
+			"name":     "harmony-mcp",
+			"version":  Version,
+			"paused":   pol.Paused(),
+			"headless": opts.Headless,
 		})
 	})
 
-	// 4. Local-only admin dashboard and control APIs (strictly blocked through any tunnel).
+	// 6. Local-only admin dashboard, live QR SVG, and control APIs (strictly blocked outside loopback).
 	mux.Handle("/ui", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(localDashboardHTML))
+	})))
+
+	mux.Handle("/api/qr.svg", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uri := pairURIFromOptions(r, authSrv, opts)
+		svg, err := lan.RenderSVGQR(uri)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(svg))
 	})))
 
 	mux.Handle("/api/status", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,19 +232,32 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			pin = "(custom passphrase configured)"
 		}
 		clientsCount, accessCount, refreshCount := authSrv.Store().Stats()
+		var hubServers []hub.ServerStatus
+		if opts.Hub != nil {
+			hubServers = opts.Hub.ListServers()
+		}
+		primaryURL := primaryEndpointURL(r, authSrv, opts)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"version":        Version,
-			"profile":        pol.Profile(),
-			"paused":         pol.Paused(),
-			"public_url":     authSrv.PublicURL(),
-			"mcp_url":        mcpURLFromPublic(authSrv.PublicURL()),
-			"pairing_pin":    pin,
-			"clients":        authSrv.Store().ListClients(),
-			"clients_count":  clientsCount,
-			"access_tokens":  accessCount,
-			"refresh_tokens": refreshCount,
-			"recent_audit":   pol.RecentAudit(50),
+			"version":         Version,
+			"handle":          opts.Handle,
+			"headless":        opts.Headless,
+			"profile":         pol.Profile(),
+			"paused":          pol.Paused(),
+			"active_jobs":     opts.Tracker.ActiveCount(),
+			"public_url":      authSrv.PublicURL(),
+			"lan_url":         opts.LANURL,
+			"tailscale_url":   opts.TailscaleURL,
+			"tls_fingerprint": opts.TLSFingerprint,
+			"mcp_url":         mcpURLFromPublic(primaryURL),
+			"pair_uri":        pairURIFromOptions(r, authSrv, opts),
+			"pairing_pin":     pin,
+			"clients":         authSrv.Store().ListClients(),
+			"clients_count":   clientsCount,
+			"access_tokens":   accessCount,
+			"refresh_tokens":  refreshCount,
+			"hub_servers":     hubServers,
+			"recent_audit":    pol.RecentAudit(50),
 		})
 	})))
 
@@ -145,6 +276,20 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 		pol.SetPaused(req.Paused)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"paused": pol.Paused()})
+	})))
+
+	mux.Handle("/api/cancel", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		cancelled := opts.Tracker.CancelAll()
+		if opts.OnCancelAll != nil {
+			opts.OnCancelAll()
+		}
+		opts.Events.PublishCancelledAll(cancelled)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"cancelled_jobs": cancelled})
 	})))
 
 	mux.Handle("/api/revoke", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,18 +316,50 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 		}
 		if strings.Contains(r.Header.Get("Accept"), "text/html") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>PC Control</title><link rel="icon" type="image/png" href="/icon.png"><link rel="icon" type="image/svg+xml" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.png"></head><body>PC Control MCP (%s)</body></html>`, Version)
+			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Harmony MCP</title><link rel="icon" type="image/png" href="/icon.png"><link rel="icon" type="image/svg+xml" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.png"></head><body>Harmony MCP (%s)</body></html>`, Version)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"name":    "gemini-pc-mcp",
+			"name":    "harmony-mcp",
 			"version": Version,
 			"mcp":     "/mcp",
 		})
 	})
 
 	return withRequestLog(mux)
+}
+
+func primaryEndpointURL(r *http.Request, authSrv *auth.Server, opts HTTPOptions) string {
+	if opts.LANURL != "" {
+		return opts.LANURL
+	}
+	if opts.TailscaleURL != "" {
+		return opts.TailscaleURL
+	}
+	if pub := authSrv.PublicURL(); pub != "" {
+		return pub
+	}
+	if r != nil {
+		return authSrv.BaseURL(r)
+	}
+	return ""
+}
+
+func pairURIFromOptions(r *http.Request, authSrv *auth.Server, opts HTTPOptions) string {
+	pin, isPass := authSrv.PairingSecret()
+	if isPass {
+		pin = "" // Never embed user's static passphrase inside a QR code automatically.
+	}
+	host, _ := os.Hostname()
+	return lan.BuildPairURI(lan.PairURIParams{
+		URL:          primaryEndpointURL(r, authSrv, opts),
+		PIN:          pin,
+		Fingerprint:  opts.TLSFingerprint,
+		Handle:       opts.Handle,
+		TailscaleURL: opts.TailscaleURL,
+		Name:         host,
+	})
 }
 
 type statusRecorder struct {
@@ -208,7 +385,7 @@ func (sr *statusRecorder) Unwrap() http.ResponseWriter {
 func withRequestLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip noisy local dashboard polling logs.
-		if r.URL.Path == "/api/status" || r.URL.Path == "/healthz" {
+		if r.URL.Path == "/api/status" || r.URL.Path == "/healthz" || r.URL.Path == "/api/qr.svg" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -232,26 +409,21 @@ func mcpURLFromPublic(pub string) string {
 	return strings.TrimRight(pub, "/") + "/mcp"
 }
 
-// allowedHostMiddleware prevents DNS rebinding while permitting the active HTTPS tunnel host.
-func allowedHostMiddleware(authSrv *auth.Server, next http.Handler) http.Handler {
+// allowedHostMiddleware prevents DNS rebinding while permitting loopback, the configured public
+// tunnel hostname, and (when enabled) private RFC1918/CGNAT LAN IPs, *.local, and *.ts.net hosts.
+func allowedHostMiddleware(authSrv *auth.Server, opts HTTPOptions, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqHost := r.Host
 		if h, _, err := net.SplitHostPort(reqHost); err == nil {
 			reqHost = h
 		}
-		reqHost = strings.ToLower(strings.Trim(reqHost, "[]"))
-
-		allowed := reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1"
-		if !allowed {
-			if pub := authSrv.PublicURL(); pub != "" {
-				if u, err := url.Parse(pub); err == nil {
-					if strings.EqualFold(reqHost, u.Hostname()) {
-						allowed = true
-					}
-				}
+		var pubHost string
+		if pub := authSrv.PublicURL(); pub != "" {
+			if u, err := url.Parse(pub); err == nil {
+				pubHost = u.Hostname()
 			}
 		}
-		if !allowed {
+		if !lan.IsAllowedHost(reqHost, pubHost, opts.AllowLAN, opts.AllowTailnet) {
 			http.Error(w, "forbidden: invalid Host header", http.StatusForbidden)
 			return
 		}
@@ -259,7 +431,7 @@ func allowedHostMiddleware(authSrv *auth.Server, next http.Handler) http.Handler
 	})
 }
 
-// loopbackOnly ensures admin endpoints can NEVER be accessed via ngrok/cloudflared/reverse proxies.
+// loopbackOnly ensures admin endpoints can NEVER be accessed via tunnels or remote LAN hosts.
 func loopbackOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isDirectLoopback(r) {
@@ -271,7 +443,6 @@ func loopbackOnly(next http.Handler) http.Handler {
 }
 
 func isDirectLoopback(r *http.Request) bool {
-	// Reject any proxied/tunneled request.
 	if r.Header.Get("X-Forwarded-For") != "" ||
 		r.Header.Get("X-Forwarded-Host") != "" ||
 		r.Header.Get("X-Real-IP") != "" ||
@@ -300,7 +471,7 @@ const localDashboardHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>gemini-pc-mcp</title>
+<title>Harmony MCP</title>
 <style>
   :root {
     --bg: #ffffff;
@@ -332,8 +503,8 @@ const localDashboardHTML = `<!doctype html>
     line-height: 1.5;
   }
   main {
-    max-width: 760px;
-    margin: 40px auto;
+    max-width: 820px;
+    margin: 36px auto;
     padding: 0 20px;
   }
   header {
@@ -367,12 +538,33 @@ const localDashboardHTML = `<!doctype html>
   button:hover { opacity: 0.7; }
   button.danger { color: var(--err); }
 
+  .top-grid {
+    display: flex;
+    gap: 24px;
+    align-items: flex-start;
+    margin: 18px 0 24px;
+    flex-wrap: wrap;
+  }
+  .qr-box {
+    flex: 0 0 180px;
+    text-align: center;
+  }
+  .qr-box img {
+    width: 180px;
+    height: 180px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    display: block;
+  }
+  .qr-cap { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 6px; }
   dl {
-    margin: 18px 0 28px;
+    flex: 1 1 380px;
+    margin: 0;
     display: grid;
-    grid-template-columns: 110px 1fr;
+    grid-template-columns: 115px 1fr;
     row-gap: 8px;
-    column-gap: 16px;
+    column-gap: 14px;
     font-size: 13px;
   }
   dt { color: var(--muted); }
@@ -381,7 +573,7 @@ const localDashboardHTML = `<!doctype html>
     font-family: var(--mono);
     display: flex;
     align-items: baseline;
-    gap: 12px;
+    gap: 10px;
     min-width: 0;
     word-break: break-all;
   }
@@ -419,7 +611,7 @@ const localDashboardHTML = `<!doctype html>
   .t { color: var(--muted); white-space: nowrap; width: 70px; }
   .s-ok { color: var(--ok); white-space: nowrap; width: 38px; }
   .s-err { color: var(--err); white-space: nowrap; width: 38px; }
-  .n { white-space: nowrap; width: 150px; }
+  .n { white-space: nowrap; width: 160px; }
   .d { color: var(--muted); text-align: right; white-space: nowrap; width: 62px; padding-right: 12px; }
   .a { color: var(--muted); word-break: break-word; }
   .a.err { color: var(--err); }
@@ -430,23 +622,37 @@ const localDashboardHTML = `<!doctype html>
 <main>
   <header>
     <div>
-      <h1 style="display:inline">gemini-pc-mcp</h1>
+      <h1 style="display:inline">harmony-mcp</h1>
+      <span id="handleTag" class="status" style="color:var(--muted)">@pc</span>
       <span id="status" class="status">running</span>
     </div>
     <div class="actions">
       <button id="pauseBtn" onclick="togglePause()">pause</button>
+      <button class="danger" onclick="cancelAll()">stop jobs</button>
       <button class="danger" onclick="revokeAll()">revoke</button>
     </div>
   </header>
 
-  <dl>
-    <dt>endpoint</dt>
-    <dd><span id="mcpUrl">-</span><button class="copy" id="cUrl" onclick="copyEl('mcpUrl','cUrl')">copy</button></dd>
-    <dt>pairing pin</dt>
-    <dd><span id="pin">-</span><button class="copy" id="cPin" onclick="copyEl('pin','cPin')">copy</button></dd>
-    <dt>session</dt>
-    <dd id="meta">-</dd>
-  </dl>
+  <div class="top-grid">
+    <div class="qr-box">
+      <img id="qrImg" src="/api/qr.svg" alt="Harmony Pairing QR">
+      <div class="qr-cap">scan in Harmony (@me)</div>
+    </div>
+    <dl>
+      <dt>endpoint</dt>
+      <dd><span id="mcpUrl">-</span><button class="copy" id="cUrl" onclick="copyEl('mcpUrl','cUrl')">copy</button></dd>
+      <dt>pairing pin</dt>
+      <dd><span id="pin">-</span><button class="copy" id="cPin" onclick="copyEl('pin','cPin')">copy</button></dd>
+      <dt>pair uri</dt>
+      <dd><span id="pairUri">-</span><button class="copy" id="cUri" onclick="copyEl('pairUri','cUri')">copy</button></dd>
+      <dt>tls fp</dt>
+      <dd id="fp">-</dd>
+      <dt>hub servers</dt>
+      <dd id="hubInfo">none</dd>
+      <dt>session</dt>
+      <dd id="meta">-</dd>
+    </dl>
+  </div>
 
   <div class="log-bar">
     <span id="logLabel">activity (0)</span>
@@ -461,6 +667,7 @@ const localDashboardHTML = `<!doctype html>
 <script>
 let paused = false;
 let rows = [];
+let lastPairUri = '';
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 async function copyEl(id, btnId) {
@@ -506,14 +713,25 @@ async function refresh() {
   try {
     const d = await (await fetch('/api/status')).json();
     paused = !!d.paused;
+    document.getElementById('handleTag').textContent = '@' + (d.handle || 'pc') + (d.headless ? ' (headless)' : '');
     const st = document.getElementById('status');
     st.textContent = paused ? 'paused' : 'running';
     st.className = 'status' + (paused ? ' paused' : '');
     document.getElementById('pauseBtn').textContent = paused ? 'resume' : 'pause';
     document.getElementById('mcpUrl').textContent = d.mcp_url || 'localhost only';
     document.getElementById('pin').textContent = d.pairing_pin || '-';
+    document.getElementById('pairUri').textContent = d.pair_uri || '-';
+    document.getElementById('fp').textContent = d.tls_fingerprint || '(none / tunnel TLS)';
+    const hubs = d.hub_servers || [];
+    document.getElementById('hubInfo').textContent = hubs.length
+      ? hubs.map(h => h.name + (h.running ? ' (on)' : ' (lazy)')).join(', ')
+      : 'none';
     document.getElementById('meta').textContent =
-      (d.profile || '-') + '  /  ' + (d.clients_count || 0) + ' clients  /  ' + (d.access_tokens || 0) + ' active tokens';
+      (d.profile || '-') + '  /  ' + (d.clients_count || 0) + ' clients  /  ' + (d.access_tokens || 0) + ' tokens  /  ' + (d.active_jobs || 0) + ' active jobs';
+    if (d.pair_uri && d.pair_uri !== lastPairUri) {
+      lastPairUri = d.pair_uri;
+      document.getElementById('qrImg').src = '/api/qr.svg?t=' + Date.now();
+    }
     rows = (d.recent_audit || []).slice().reverse();
     renderAudit();
   } catch (e) {}
@@ -521,6 +739,10 @@ async function refresh() {
 
 async function togglePause() {
   await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ paused: !paused }) });
+  refresh();
+}
+async function cancelAll() {
+  await fetch('/api/cancel', { method: 'POST' });
   refresh();
 }
 async function revokeAll() {

@@ -7,6 +7,7 @@ type Callbacks struct {
 	OpenDashboard func()
 	CopyMCPURL    func()
 	CopyPIN       func()
+	CopyPairURI   func()
 	Quit          func()
 }
 

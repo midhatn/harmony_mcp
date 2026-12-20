@@ -1,19 +1,21 @@
 version: 2
 
-project_name: gemini-pc-mcp
+project_name: harmony-mcp
 
 before:
   hooks:
     - go mod tidy
 
 builds:
-  - id: gemini-pc-mcp
-    main: ./cmd/gemini-pc-mcp
-    binary: gemini-pc-mcp
+  - id: harmony-mcp
+    main: ./cmd/harmony-mcp
+    binary: harmony-mcp
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w -X github.com/Waddah0-0/gemini-pc-mcp/internal/server.Version={{.Version}}
+      - -s -w -X github.com/midhatn/harmony_mcp/internal/server.Version={{.Version}}
     goos:
       - windows
       - linux
@@ -29,6 +31,7 @@ archives:
         formats: [zip]
     files:
       - LICENSE
+      - NOTICE
       - README.md
       - config.example.yaml
 

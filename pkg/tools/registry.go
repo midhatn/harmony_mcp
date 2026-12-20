@@ -12,8 +12,8 @@ import (
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
+	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/policy"
 )
 
 // Dependencies bundles shared runtime services injected into every tool pack.
@@ -22,6 +22,8 @@ type Dependencies struct {
 	Platform   platform.Platform
 	Transport  string // "http" or "stdio"
 	PublicURL  string // optional external HTTPS base URL (used for icon URLs)
+	Headless   bool   // when true, desktop GUI/window tools are hidden
+	Tracker    *ExecutionTracker
 	OnActivity func(toolName, label string)
 	Registry   *Registry // populated by Register, used by the batch tool
 }
@@ -85,50 +87,54 @@ func IsGUITool(name string) bool {
 	}
 }
 
-func activityLabel(tool *mcp.Tool) string {
+func activityLabel(ctx context.Context, tool *mcp.Tool) string {
+	client := ClientNameFromContext(ctx)
+	var verb string
 	switch tool.Name {
 	case "screen_capture":
-		return "Gemini · Viewing screen"
+		verb = "Viewing screen"
 	case "screen_info":
-		return "Gemini · Checking displays"
+		verb = "Checking displays"
 	case "mouse_action":
-		return "Gemini · Moving mouse"
+		verb = "Moving mouse"
 	case "keyboard_action":
-		return "Gemini · Typing / key input"
+		verb = "Typing / key input"
 	case "gui_batch":
-		return "Gemini · Running GUI sequence"
+		verb = "Running GUI sequence"
 	case "batch":
-		return "Gemini · Running tool batch"
+		verb = "Running tool batch"
 	case "batch_read":
-		return "Gemini · Reading data in batch"
+		verb = "Reading data in batch"
 	case "ui_inspect":
-		return "Gemini · Inspecting UI"
+		verb = "Inspecting UI"
 	case "ui_click":
-		return "Gemini · Clicking UI element"
+		verb = "Clicking UI element"
 	case "window_list":
-		return "Gemini · Checking windows"
+		verb = "Checking windows"
 	case "window_manage":
-		return "Gemini · Managing window"
+		verb = "Managing window"
 	case "app_launch":
-		return "Gemini · Opening app"
+		verb = "Opening app"
 	case "shell_exec":
-		return "Gemini · Running command"
+		verb = "Running command"
 	case "shell_session_start", "shell_session_send", "shell_session_close":
-		return "Gemini · Interactive terminal"
+		verb = "Interactive terminal"
 	case "fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "fs_manage":
-		return "Gemini · Working with files"
+		verb = "Working with files"
 	case "clipboard_get", "clipboard_set":
-		return "Gemini · Using clipboard"
+		verb = "Using clipboard"
 	case "notify":
-		return "Gemini · Sending notification"
+		verb = "Sending notification"
 	case "media_control":
-		return "Gemini · Adjusting media"
+		verb = "Adjusting media"
 	default:
 		if tool.Title != "" {
-			return "Gemini · " + tool.Title
+			verb = tool.Title
+		} else {
+			verb = tool.Name
 		}
-		return "Gemini · " + tool.Name
 	}
+	return client + " · " + verb
 }
 
 // BoolPtr returns a pointer to b (convenience for ToolAnnotations.DestructiveHint / OpenWorldHint).
@@ -238,10 +244,13 @@ func Register[In, Out any](
 		}
 
 		if deps.OnActivity != nil {
-			deps.OnActivity(tool.Name, activityLabel(tool))
+			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
 		}
 
-		out, err := handler(ctx, input)
+		runCtx, done := deps.Tracker.Start(ctx)
+		defer done()
+
+		out, err := handler(runCtx, input)
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -270,7 +279,8 @@ func Register[In, Out any](
 
 	deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invoke))
 
-	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		ctx = attachRequestProgress(ctx, req)
 		res, err := invoke(ctx, input)
 		return res, nil, err
 	})
@@ -312,10 +322,13 @@ func RegisterRaw[In any](
 		}
 
 		if deps.OnActivity != nil {
-			deps.OnActivity(tool.Name, activityLabel(tool))
+			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
 		}
 
-		res, err := handler(ctx, input)
+		runCtx, done := deps.Tracker.Start(ctx)
+		defer done()
+
+		res, err := handler(runCtx, input)
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -333,7 +346,8 @@ func RegisterRaw[In any](
 
 	deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invoke))
 
-	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		ctx = attachRequestProgress(ctx, req)
 		res, err := invoke(ctx, input)
 		return res, nil, err
 	})

@@ -22,7 +22,7 @@ import (
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/midhatn/harmony_mcp/internal/config"
 )
 
 const (
@@ -71,12 +71,14 @@ type Server struct {
 	store         *Store
 	httpClient    *http.Client
 
-	mu           sync.RWMutex
-	publicURL    string
-	pairingSecret string
-	isPassphrase bool
-	pending      map[string]*pendingAuth
-	codes        map[string]*authCode
+	mu              sync.RWMutex
+	publicURL       string
+	pairingSecret   string
+	isPassphrase    bool
+	pending         map[string]*pendingAuth
+	codes           map[string]*authCode
+	pairFailedTries int
+	pairLockedUntil time.Time
 }
 
 // NewServer creates an embedded OAuth 2.1 server ready to serve MCP clients.
@@ -217,6 +219,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("/oauth/authorize", http.HandlerFunc(s.handleAuthorize))
 	mux.Handle("/oauth/token", withCORS(http.HandlerFunc(s.handleToken)))
 	mux.Handle("/oauth/revoke", withCORS(http.HandlerFunc(s.handleRevoke)))
+	// Direct single-use Pairing PIN -> OAuth 2.1 token exchange (for QR pairing / native Harmony Android).
+	mux.Handle("/oauth/pair", withCORS(http.HandlerFunc(s.handlePair)))
 }
 
 // RequireBearerMiddleware wraps an MCP HTTP handler with RFC 9728 + OAuth 2.1 bearer verification.
@@ -269,7 +273,7 @@ func (s *Server) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.
 		AuthorizationServers:   []string{base},
 		ScopesSupported:        []string{DefaultScope, "mcp:tools"},
 		BearerMethodsSupported: []string{"header"},
-		ResourceName:           "gemini-pc-mcp (" + hostnameOrDefault() + ")",
+		ResourceName:           "Harmony MCP (" + hostnameOrDefault() + ")",
 	}
 	mcpauth.ProtectedResourceMetadataHandler(meta).ServeHTTP(w, r)
 }
@@ -361,7 +365,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate client_id")
 		return
 	}
-	clientID = "gpc_" + clientID
+	clientID = "hmcp_" + clientID
 
 	var rawSecret, secretHash string
 	if authMethod != "none" {
@@ -506,7 +510,7 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	pa, ok := s.pending[nonce]
 	if !ok {
 		s.mu.Unlock()
-		http.Error(w, "authorization request expired or invalid — please restart pairing from Gemini", http.StatusBadRequest)
+		http.Error(w, "authorization request expired or invalid — please restart pairing", http.StatusBadRequest)
 		return
 	}
 	if decision != "approve" {
@@ -575,6 +579,109 @@ type tokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 	Scope        string `json:"scope,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	ClientName   string `json:"client_name,omitempty"`
+}
+
+type pairRequest struct {
+	PIN        string `json:"pin"`
+	Code       string `json:"code"` // optional alias for pin
+	ClientName string `json:"client_name"`
+	DeviceID   string `json:"device_id"`
+	Resource   string `json:"resource"`
+}
+
+// handlePair exchanges the single-use 6-digit Pairing PIN (or passphrase) directly for an OAuth 2.1
+// access/refresh token pair with no browser redirect required (used by Harmony Android QR pairing).
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
+	var req pairRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	providedRaw := strings.TrimSpace(req.PIN)
+	if providedRaw == "" {
+		providedRaw = strings.TrimSpace(req.Code)
+	}
+	if providedRaw == "" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "pin is required")
+		return
+	}
+
+	s.mu.Lock()
+	if time.Now().Before(s.pairLockedUntil) {
+		s.mu.Unlock()
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many invalid pairing attempts; retry shortly")
+		return
+	}
+	expected := normalizePIN(s.pairingSecret, s.isPassphrase)
+	provided := normalizePIN(providedRaw, s.isPassphrase)
+	match := len(expected) > 0 && subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
+	if !match {
+		s.pairFailedTries++
+		if s.pairFailedTries >= 5 {
+			s.pairLockedUntil = time.Now().Add(30 * time.Second)
+			s.pairFailedTries = 0
+			// Also rotate random PIN after 5 wrong guesses to defeat brute force.
+			if !s.isPassphrase {
+				if nextPIN, err := generatePairingPIN(); err == nil {
+					s.pairingSecret = nextPIN
+				}
+			}
+		}
+		s.mu.Unlock()
+		time.Sleep(250 * time.Millisecond)
+		writeOAuthError(w, http.StatusUnauthorized, "invalid_grant", "invalid pairing PIN")
+		return
+	}
+
+	// Single-use guarantee: immediately rotate random Pairing PIN on successful exchange.
+	s.pairFailedTries = 0
+	s.pairLockedUntil = time.Time{}
+	if !s.isPassphrase {
+		if nextPIN, err := generatePairingPIN(); err == nil {
+			s.pairingSecret = nextPIN
+		}
+	}
+	s.mu.Unlock()
+
+	clientName := strings.TrimSpace(req.ClientName)
+	if clientName == "" {
+		clientName = "Harmony Android"
+	}
+	if len(clientName) > 64 {
+		clientName = clientName[:64]
+	}
+
+	cidRand, err := randomToken(16)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate client_id")
+		return
+	}
+	clientID := "hmcp_" + cidRand
+
+	client := &Client{
+		ClientID:                clientID,
+		ClientName:              clientName,
+		TokenEndpointAuthMethod: "none",
+		CreatedAt:               time.Now().UTC(),
+		Source:                  "pair",
+	}
+	if err := s.store.PutClient(client); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist paired client")
+		return
+	}
+
+	// Leave resource empty when omitted so Harmony Android can seamlessly roam between LAN HTTPS and Tailscale Serve.
+	boundResource := strings.TrimSpace(req.Resource)
+	s.issueAndRespondTokens(w, client.ClientID, client.ClientName, []string{DefaultScope, "mcp:tools"}, boundResource)
 }
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -753,6 +860,8 @@ func (s *Server) issueAndRespondTokens(w http.ResponseWriter, clientID, clientNa
 		ExpiresIn:    int64(s.accessTTL.Seconds()),
 		RefreshToken: rawRefresh,
 		Scope:        strings.Join(scopes, " "),
+		ClientID:     clientID,
+		ClientName:   clientName,
 	})
 }
 
@@ -904,7 +1013,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize gemini-pc-mcp</title>
+<title>Authorize Harmony MCP</title>
 <style>
   :root {
     color-scheme: dark;
@@ -1019,7 +1128,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <body>
 <div class="card">
   <h1>Authorize computer access</h1>
-  <p class="sub"><strong>{{.ClientName}}</strong> wants to connect to <strong>{{.HostName}}</strong> via gemini-pc-mcp.</p>
+  <p class="sub"><strong>{{.ClientName}}</strong> wants to connect to <strong>{{.HostName}}</strong> via Harmony MCP.</p>
 
   <div class="meta">
     <div class="row"><span class="k">Host PC</span><span class="v">{{.HostName}}</span></div>

@@ -16,13 +16,14 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
 type interactiveSession struct {
 	id        string
 	shellName string
 	cmd       *exec.Cmd
+	pg        *processGroup
 	stdin     io.WriteCloser
 	doneCh    chan struct{}
 
@@ -68,6 +69,9 @@ func (s *interactiveSession) hasOutput() bool {
 
 func (s *interactiveSession) close() error {
 	_ = s.stdin.Close()
+	if s.pg != nil {
+		s.pg.Kill()
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
@@ -128,6 +132,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 
 		bin, args := resolveInteractiveShell(in.Shell)
 		cmd := exec.Command(bin, args...)
+		configureProcessGroup(cmd)
 		if in.Cwd != "" {
 			cmd.Dir = in.Cwd
 		}
@@ -146,6 +151,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		if err := cmd.Start(); err != nil {
 			return sessionStartOutput{}, fmt.Errorf("start shell %q: %w", bin, err)
 		}
+		pg := attachProcessGroup(cmd)
 
 		var idBytes [6]byte
 		_, _ = rand.Read(idBytes[:])
@@ -155,6 +161,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			id:        id,
 			shellName: bin,
 			cmd:       cmd,
+			pg:        pg,
 			stdin:     stdin,
 			doneCh:    make(chan struct{}),
 		}
@@ -173,6 +180,9 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			// so final output is never lost and no send sees partial output.
 			pumps.Wait()
 			err := cmd.Wait()
+			if sess.pg != nil {
+				sess.pg.Close()
+			}
 			sess.mu.Lock()
 			sess.exited = true
 			sess.exitErr = err

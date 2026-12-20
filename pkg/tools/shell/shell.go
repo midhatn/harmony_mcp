@@ -1,10 +1,12 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +17,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
 // Register adds shell, interactive session, and process management tools to the MCP server.
@@ -49,7 +51,7 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "shell_exec",
 		Title:       "Execute Shell Command",
-		Description: "Execute a command in PowerShell, cmd, or sh on the host computer and return stdout, stderr, and exit code.",
+		Description: "Execute a command in PowerShell, cmd, or sh on the host computer and return stdout, stderr, and exit code. Emits live progress notifications during long runs and cleans up entire child process trees on cancellation.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Execute Shell Command",
 			ReadOnlyHint:    false,
@@ -83,7 +85,8 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		defer cancel()
 
 		bin, args := resolveShell(in.Shell, in.Command)
-		cmd := exec.CommandContext(execCtx, bin, args...)
+		cmd := exec.Command(bin, args...)
+		configureProcessGroup(cmd)
 		if in.Cwd != "" {
 			cmd.Dir = in.Cwd
 		}
@@ -95,23 +98,123 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			cmd.Env = env
 		}
 
-		var stdoutBuf, stderrBuf bytes.Buffer
-		cmd.Stdout = &stdoutBuf
-		cmd.Stderr = &stderrBuf
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			return out, fmt.Errorf("stdout pipe: %w", err)
+		}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			return out, fmt.Errorf("stderr pipe: %w", err)
+		}
 
 		start := time.Now()
-		err := cmd.Run()
+		if err := cmd.Start(); err != nil {
+			return out, fmt.Errorf("failed to start shell %q: %w", bin, err)
+		}
+
+		// Wrap child in a Win32 Job Object (or Unix process group) so cancel/timeout kills the entire build tree.
+		pg := attachProcessGroup(cmd)
+		defer pg.Close()
+
+		doneCh := make(chan struct{})
+		go func() {
+			select {
+			case <-execCtx.Done():
+				pg.Kill()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			case <-doneCh:
+			}
+		}()
+
+		var stdoutBuf, stderrBuf bytes.Buffer
+		var tailMu sync.Mutex
+		var lastLine string
+		var lineCount int
+
+		tools.ReportProgress(ctx, 0, 0, "Started: "+summarizeCommand(in.Command))
+
+		pump := func(r io.Reader, dst *bytes.Buffer) {
+			br := bufio.NewReaderSize(r, 8192)
+			for {
+				chunk, readErr := br.ReadString('\n')
+				if len(chunk) > 0 {
+					dst.WriteString(chunk)
+					clean := cleanProgressLine(chunk)
+					if clean != "" {
+						tailMu.Lock()
+						lastLine = clean
+						lineCount++
+						tailMu.Unlock()
+					}
+				}
+				if readErr != nil {
+					return
+				}
+			}
+		}
+
+		var pumpWG sync.WaitGroup
+		pumpWG.Add(2)
+		go func() {
+			defer pumpWG.Done()
+			pump(stdoutPipe, &stdoutBuf)
+		}()
+		go func() {
+			defer pumpWG.Done()
+			pump(stderrPipe, &stderrBuf)
+		}()
+
+		// Periodic live progress reporter over MCP notifications/progress.
+		progressDone := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(1200 * time.Millisecond)
+			defer ticker.Stop()
+			step := 1.0
+			for {
+				select {
+				case <-progressDone:
+					return
+				case <-ticker.C:
+					tailMu.Lock()
+					msg := lastLine
+					tailMu.Unlock()
+					if msg == "" {
+						msg = fmt.Sprintf("Running (%s)...", time.Since(start).Round(time.Second))
+					}
+					tools.ReportProgress(ctx, step, 0, msg)
+					step++
+				}
+			}
+		}()
+
+		pumpWG.Wait()
+		waitErr := cmd.Wait()
+		close(progressDone)
+		close(doneCh)
 		out.DurationMs = time.Since(start).Milliseconds()
+
+		// Emit final completion progress update.
+		tailMu.Lock()
+		finalLine := lastLine
+		tailMu.Unlock()
+		if finalLine == "" {
+			finalLine = fmt.Sprintf("Completed in %dms", out.DurationMs)
+		}
+		tools.ReportProgress(ctx, float64(max(lineCount, 1)), 0, finalLine)
 
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			out.TimedOut = true
 			out.ExitCode = -1
-		} else if err != nil {
+		} else if errors.Is(execCtx.Err(), context.Canceled) {
+			return out, context.Canceled
+		} else if waitErr != nil {
 			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
+			if errors.As(waitErr, &exitErr) {
 				out.ExitCode = exitErr.ExitCode()
 			} else {
-				return out, fmt.Errorf("failed to start shell %q: %w", bin, err)
+				return out, fmt.Errorf("shell %q failed: %w", bin, waitErr)
 			}
 		}
 
@@ -129,6 +232,29 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 
 		return out, nil
 	})
+}
+
+func summarizeCommand(cmd string) string {
+	s := strings.Join(strings.Fields(cmd), " ")
+	if len(s) > 80 {
+		return s[:77] + "..."
+	}
+	return s
+}
+
+// cleanProgressLine trims whitespace/CR and drops PowerShell 5.1 CLIXML noise from progress lines.
+func cleanProgressLine(line string) string {
+	s := strings.TrimSpace(line)
+	if idx := strings.LastIndex(s, "\r"); idx >= 0 {
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if s == "" || strings.HasPrefix(s, "#< CLIXML") || strings.HasPrefix(s, "<Objs ") {
+		return ""
+	}
+	if len(s) > 160 {
+		s = s[:157] + "..."
+	}
+	return s
 }
 
 // lookPwsh caches the PowerShell 7 lookup so repeat shell_exec calls avoid repeated PATH scans.
@@ -172,7 +298,7 @@ func truncateOutput(s string, maxBytes int, label string) (trimmed string, trunc
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s, false, ""
 	}
-	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("gemini-pc-mcp-%s-%d.log", label, time.Now().UnixNano()))
+	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("harmony-mcp-%s-%d.log", label, time.Now().UnixNano()))
 	if err := os.WriteFile(tmpPath, []byte(s), 0o600); err == nil {
 		spillPath = tmpPath
 	}

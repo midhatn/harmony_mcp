@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/midhatn/harmony_mcp/internal/config"
 )
 
 var (
@@ -53,6 +53,9 @@ type Engine struct {
 	auditFile *os.File
 	recent    []AuditEvent
 	recentCap int
+
+	pauseCbMu     sync.RWMutex
+	onPauseChange func(paused bool)
 }
 
 // New creates a new policy engine and opens the JSONL audit log (if configured).
@@ -131,9 +134,24 @@ func (e *Engine) Paused() bool {
 	return e.paused.Load()
 }
 
-// SetPaused toggles the global kill-switch.
+// SetOnPauseChange registers a callback invoked whenever the pause kill-switch changes state.
+func (e *Engine) SetOnPauseChange(fn func(paused bool)) {
+	e.pauseCbMu.Lock()
+	e.onPauseChange = fn
+	e.pauseCbMu.Unlock()
+}
+
+// SetPaused toggles the global kill-switch and notifies listeners if the state changed.
 func (e *Engine) SetPaused(p bool) {
-	e.paused.Store(p)
+	prev := e.paused.Swap(p)
+	if prev != p {
+		e.pauseCbMu.RLock()
+		cb := e.onPauseChange
+		e.pauseCbMu.RUnlock()
+		if cb != nil {
+			cb(p)
+		}
+	}
 }
 
 // ToolAllowed reports whether a tool is statically permitted by the active profile and disabled list.

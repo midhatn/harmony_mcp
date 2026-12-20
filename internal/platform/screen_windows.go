@@ -3,12 +3,10 @@
 package platform
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
-	"image/jpeg"
 	"math"
 	"syscall"
 	"time"
@@ -147,24 +145,9 @@ func (b *windowsBackend) ListDisplays(_ context.Context) ([]DisplayInfo, error) 
 	return displays, nil
 }
 
-// CaptureScreen captures a display, virtual desktop, region, or window and returns a compressed JPEG
-// alongside exact coordinate mapping metadata.
+// CaptureScreen captures a display, virtual desktop, region, or window and runs the
+// post-capture vision pipeline (32px alignment / target_tokens, dHash dedup, post-downscale SoM, JPEG).
 func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOptions) (*ScreenCaptureResult, error) {
-	maxW := opts.MaxWidth
-	if maxW <= 0 {
-		maxW = 1280
-	}
-	if maxW > 3840 {
-		maxW = 3840
-	}
-	quality := opts.Quality
-	if quality <= 0 {
-		quality = 75
-	}
-	if quality > 95 {
-		quality = 95
-	}
-
 	var srcX, srcY, srcW, srcH int
 	var img *image.RGBA
 	var err error
@@ -240,34 +223,7 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 		return nil, err
 	}
 
-	finalImg := img
-	if srcW > maxW {
-		dstH := int(math.Round(float64(srcH) * (float64(maxW) / float64(srcW))))
-		if dstH < 1 {
-			dstH = 1
-		}
-		finalImg = resizeBilinear(img, maxW, dstH)
-	}
-
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, finalImg, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, fmt.Errorf("jpeg encode: %w", err)
-	}
-
-	imgW := finalImg.Bounds().Dx()
-	imgH := finalImg.Bounds().Dy()
-	return &ScreenCaptureResult{
-		JPEG:         buf.Bytes(),
-		MIMEType:     "image/jpeg",
-		ImageWidth:   imgW,
-		ImageHeight:  imgH,
-		OriginX:      srcX,
-		OriginY:      srcY,
-		SourceWidth:  srcW,
-		SourceHeight: srcH,
-		ScaleX:       math.Round(float64(srcW)/float64(imgW)*10000) / 10000,
-		ScaleY:       math.Round(float64(srcH)/float64(imgH)*10000) / 10000,
-	}, nil
+	return ProcessCapturedFrame(img, srcX, srcY, opts)
 }
 
 func captureDesktopGDI(x, y, w, h int) (*image.RGBA, error) {
@@ -365,43 +321,6 @@ func extractRGBAFromBitmap(dc, hBmp uintptr, w, h int) (*image.RGBA, error) {
 		Stride: w * 4,
 		Rect:   image.Rect(0, 0, w, h),
 	}, nil
-}
-
-func resizeBilinear(src *image.RGBA, dstW, dstH int) *image.RGBA {
-	srcB := src.Bounds()
-	srcW, srcH := srcB.Dx(), srcB.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-
-	xRatio := float64(srcW-1) / float64(max(dstW-1, 1))
-	yRatio := float64(srcH-1) / float64(max(dstH-1, 1))
-
-	for y := 0; y < dstH; y++ {
-		sy := float64(y) * yRatio
-		y0 := int(sy)
-		y1 := min(y0+1, srcH-1)
-		wy := sy - float64(y0)
-
-		for x := 0; x < dstW; x++ {
-			sx := float64(x) * xRatio
-			x0 := int(sx)
-			x1 := min(x0+1, srcW-1)
-			wx := sx - float64(x0)
-
-			i00 := y0*src.Stride + x0*4
-			i10 := y0*src.Stride + x1*4
-			i01 := y1*src.Stride + x0*4
-			i11 := y1*src.Stride + x1*4
-
-			di := y*dst.Stride + x*4
-			for c := 0; c < 3; c++ {
-				top := float64(src.Pix[i00+c])*(1-wx) + float64(src.Pix[i10+c])*wx
-				bot := float64(src.Pix[i01+c])*(1-wx) + float64(src.Pix[i11+c])*wx
-				dst.Pix[di+c] = uint8(top*(1-wy) + bot*wy + 0.5)
-			}
-			dst.Pix[di+3] = 255
-		}
-	}
-	return dst
 }
 
 func getSystemMetric(index int) int {

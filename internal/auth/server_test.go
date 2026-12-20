@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/midhatn/harmony_mcp/internal/config"
 )
 
 func TestFullOAuth21MCPFlow(t *testing.T) {
@@ -236,5 +236,107 @@ func TestFullOAuth21MCPFlow(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after revocation, got %d", resp2.StatusCode)
+	}
+}
+
+func TestDirectOAuthPairSingleUse(t *testing.T) {
+	store, err := NewStore("")
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authSrv, err := NewServer(Options{
+		Config:        config.DefaultConfig().Auth,
+		PolicyProfile: config.ProfileFull,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	authSrv.RegisterRoutes(mux)
+	mux.Handle("/mcp", authSrv.RequireBearerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})))
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	pin1, isPass := authSrv.PairingSecret()
+	if isPass || pin1 == "" {
+		t.Fatalf("expected random pairing PIN, got pin=%q isPass=%v", pin1, isPass)
+	}
+
+	// Wrong PIN must fail with 401.
+	badBody, _ := json.Marshal(map[string]any{"pin": "000-000", "client_name": "Harmony Android"})
+	badResp, err := http.Post(ts.URL+"/oauth/pair", "application/json", bytes.NewReader(badBody))
+	if err != nil {
+		t.Fatalf("POST /oauth/pair bad: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad PIN, got %d", badResp.StatusCode)
+	}
+
+	// Valid PIN (stripped dash format also accepted) succeeds and returns Bearer + refresh tokens.
+	goodBody, _ := json.Marshal(map[string]any{
+		"pin":         strings.ReplaceAll(pin1, "-", ""),
+		"client_name": "Harmony Android",
+	})
+	resp, err := http.Post(ts.URL+"/oauth/pair", "application/json", bytes.NewReader(goodBody))
+	if err != nil {
+		t.Fatalf("POST /oauth/pair good: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("expected 200 on /oauth/pair, got %d: %s", resp.StatusCode, string(b))
+	}
+	var tok tokenResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode pair response: %v", err)
+	}
+	resp.Body.Close()
+	if tok.AccessToken == "" || tok.RefreshToken == "" || tok.ClientID == "" || tok.ClientName != "Harmony Android" {
+		t.Fatalf("unexpected pair token response: %+v", tok)
+	}
+
+	// PIN must have rotated immediately (strictly single-use).
+	pin2, _ := authSrv.PairingSecret()
+	if pin2 == pin1 {
+		t.Fatalf("expected single-use PIN to rotate after successful /oauth/pair")
+	}
+
+	// Replaying old PIN must fail with 401!
+	replayResp, err := http.Post(ts.URL+"/oauth/pair", "application/json", bytes.NewReader(goodBody))
+	if err != nil {
+		t.Fatalf("POST /oauth/pair replay: %v", err)
+	}
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when replaying single-use PIN, got %d", replayResp.StatusCode)
+	}
+
+	// Issued token verifies cleanly and populates client_name in TokenInfo.Extra.
+	ti, err := authSrv.VerifyToken(t.Context(), tok.AccessToken, nil)
+	if err != nil {
+		t.Fatalf("VerifyToken: %v", err)
+	}
+	if got, _ := ti.Extra["client_name"].(string); got != "Harmony Android" {
+		t.Fatalf("expected TokenInfo.Extra[client_name]=Harmony Android, got %q", got)
+	}
+
+	// Token grants access to /mcp.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	mcpResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /mcp with paired token: %v", err)
+	}
+	mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /mcp with paired token, got %d", mcpResp.StatusCode)
 	}
 }

@@ -1,52 +1,31 @@
-# Local MCP clients (stdio mode)
+# Local MCP Clients (`stdio` mode)
 
-When running locally with Gemini CLI, Claude Desktop, Cursor, or Antigravity, you do not need a tunnel or OAuth. Run `gemini-pc-mcp` with `--transport stdio` so the client launches it directly over stdin/stdout.
-
-## Gemini CLI
-
-Add an entry to `~/.gemini/settings.json`:
+When running locally with Gemini CLI, Claude Desktop, Cursor, or Antigravity, you do not need TLS, mDNS, or OAuth. Run `harmony-mcp` with `--transport stdio`:
 
 ```json
 {
   "mcpServers": {
-    "pc-control": {
-      "command": "C:\\path\\to\\gemini-pc-mcp.exe",
+    "harmony-pc": {
+      "command": "C:\\path\\to\\harmony-mcp.exe",
       "args": ["start", "--transport", "stdio"]
     }
   }
 }
 ```
 
-## Claude Desktop
-
-Add the same block to `%APPDATA%\Claude\claude_desktop_config.json`:
+## Headless Linux / macOS
 
 ```json
 {
   "mcpServers": {
-    "pc-control": {
-      "command": "C:\\path\\to\\gemini-pc-mcp.exe",
-      "args": ["start", "--transport", "stdio"]
+    "harmony-server": {
+      "command": "/usr/local/bin/harmony-mcp",
+      "args": ["start", "--transport", "stdio", "--headless"]
     }
   }
 }
 ```
 
-## Cursor / VS Code / Antigravity
+## Stricter Profiles
 
-Point your MCP config (`mcp.json` or `mcp_config.json`) at:
-
-```json
-{
-  "mcpServers": {
-    "pc-control": {
-      "command": "C:\\path\\to\\gemini-pc-mcp.exe",
-      "args": ["start", "--transport", "stdio", "--profile", "full"]
-    }
-  }
-}
-```
-
-## Using a stricter profile for local agents
-
-Pass `--profile balanced` or `--profile readonly` in `args` if you want a local coding agent to inspect screenshots, windows, and files without running arbitrary destructive shell commands. All calls in stdio mode are still written to `%LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl`.
+Pass `--profile balanced` or `--profile readonly` in `args` to restrict write/exec actions. All calls in `stdio` mode are still audited to `audit.jsonl`.

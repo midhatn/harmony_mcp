@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/midhatn/harmony_mcp/internal/config"
 )
 
 func TestPolicyProfilesAndKillSwitch(t *testing.T) {

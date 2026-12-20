@@ -19,7 +19,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
 // Register adds all filesystem tools to the MCP server.
@@ -469,7 +469,7 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
-	}, func(_ context.Context, in fsSearchInput) (fsSearchOutput, error) {
+	}, func(ctx context.Context, in fsSearchInput) (fsSearchOutput, error) {
 		var out fsSearchOutput
 		if strings.TrimSpace(in.Root) == "" {
 			return out, errors.New("root directory is required")
@@ -500,14 +500,24 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 
 		skipDirs := map[string]bool{".git": true, "node_modules": true, ".venv": true, "vendor": true}
 		errStop := errors.New("limit reached")
+		dirsVisited := 0
 
 		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
 			if err != nil {
 				return nil
 			}
 			if d.IsDir() {
 				if skipDirs[d.Name()] {
 					return filepath.SkipDir
+				}
+				dirsVisited++
+				if dirsVisited%50 == 0 {
+					tools.ReportProgress(ctx, float64(dirsVisited), 0, fmt.Sprintf("Scanned %d dirs (%d matches)", dirsVisited, len(out.Matches)))
 				}
 				return nil
 			}

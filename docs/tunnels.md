@@ -1,61 +1,39 @@
-# HTTPS tunnel options
+# Networking, Private LAN & HTTPS Tunnel Options
 
-The Gemini web and mobile apps require a public `https://` endpoint for custom MCP servers. `gemini-pc-mcp` always listens on loopback (`127.0.0.1:8765`) and lets you pick how to expose it.
+Harmony MCP (`harmony-mcp`) supports **zero-cloud private networking** (direct Wi-Fi LAN HTTPS + mDNS or private Tailscale Serve) as well as public HTTPS tunnels when connecting cloud-hosted MCP clients such as Gemini Web/Mobile.
 
 ## Comparison
 
-| Provider | Permanent free URL | Account required | Free tier limits | Best for |
-|---|---|---|---|---|
-| Tailscale Funnel | Yes (`*.ts.net`) | Free personal account | No session timeout | Daily personal use |
-| ngrok | 1 static domain | Free account + authtoken | 1 simultaneous agent on free tier | If you are not already running ngrok for another service |
-| Cloudflare Tunnel (`cloudflared`) | Named tunnel (requires your domain); Quick Tunnel is random | None for Quick Tunnel; free account for named | Quick Tunnel DNS can lag or flake occasionally | Users who already have a domain on Cloudflare |
-| Custom reverse proxy (`--public-url`) | Yes | Your own host/VPS | None | Self-hosters using Caddy, Nginx, or WireGuard |
+| Mode / Provider | Public Internet Exposure | Best For |
+|---|---|---|
+| **Direct Wi-Fi LAN (`--lan`)** | None (private LAN only) | Harmony Android (`@me`) on same Wi-Fi — auto-discovered via `_mcp._tcp` mDNS + TOFU SHA-256 TLS cert + 1-scan QR |
+| **Tailscale Serve (`--tunnel tailscale-serve`)** | None (private WireGuard tailnet only) | Harmony Android (`@me`) away from home / over cellular, or headless `@server` dev boxes |
+| **Tailscale Funnel (`--tunnel tailscale`)** | Public `*.ts.net` | Cloud MCP clients (Gemini web/mobile) needing a permanent public HTTPS URL |
+| **ngrok (`--tunnel ngrok`)** | Public ngrok domain | Quick public HTTPS tunnel |
+| **Cloudflare Tunnel (`--tunnel cloudflared`)** | Public `trycloudflare.com` / custom domain | Cloud MCP clients via HTTP/2 |
+| **Custom reverse proxy (`--public-url`)** | Your proxy | Caddy / Nginx / WireGuard self-hosters |
 
-## Tailscale Funnel (recommended)
-
-1. Install Tailscale: `winget install Tailscale.Tailscale` (or download from `https://tailscale.com/download/windows`).
-2. Sign in from the Tailscale taskbar icon.
-3. Run:
+## 1. Zero-Cloud Private LAN (`--lan`)
 
 ```powershell
-.\bin\gemini-pc-mcp.exe start --tunnel tailscale
+.\bin\harmony-mcp.exe start --lan --tray
 ```
 
-The first run prints a one-time Tailscale admin link if Funnel is not yet enabled on your tailnet. After enabling it, your PC keeps the same `https://<hostname>.<tailnet>.ts.net/mcp` URL across restarts and reboots.
+- Generates a persistent ECDSA P-256 self-signed TLS certificate in `%LOCALAPPDATA%\harmony-mcp\lan_tls.{crt,key}`.
+- Advertises `_mcp._tcp.local.` over UDP multicast mDNS with TXT records (`v=1`, `path=/mcp`, `tls=1`, `fp=<sha256>`, `handle=pc`).
+- Prints a terminal QR code (and serves `/api/qr.svg` on `/ui`) encoding `harmony-mcp://pair?url=...&pin=...&fp=...&handle=pc`.
 
-## ngrok
-
-1. Install `ngrok` and configure your authtoken (`ngrok config add-authtoken <token>`).
-2. Run:
+## 2. Private Tailscale Serve (`--tunnel tailscale-serve`)
 
 ```powershell
-.\bin\gemini-pc-mcp.exe start --tunnel ngrok
+.\bin\harmony-mcp.exe start --tunnel tailscale-serve --tray
 ```
 
-If you claimed a free static domain in the ngrok dashboard, pass `--ngrok-domain your-name.ngrok-free.app` (or set `tunnel.ngrok_domain` in `config.yaml`).
+Runs `tailscale serve --https=443 http://127.0.0.1:8765`, giving you a valid tailnet-only HTTPS certificate at `https://<hostname>.<tailnet>.ts.net/mcp` that is strictly unreachable from the public internet.
 
-Note: the ngrok free tier only allows 1 running agent at a time. If you already run ngrok for another local MCP server, use Tailscale Funnel or Cloudflare Tunnel here so they do not conflict.
+## 3. Public HTTPS Tunnels (for cloud Gemini App)
 
-## Cloudflare Tunnel (`cloudflared`)
-
-Place `cloudflared.exe` in your `PATH` or right next to `gemini-pc-mcp.exe`, then run:
-
-```powershell
-.\bin\gemini-pc-mcp.exe start --tunnel cloudflared
-```
-
-`gemini-pc-mcp` runs `cloudflared` over `--protocol http2` (TCP 443) so it works on networks that block UDP QUIC port 7844. For a permanent URL on your own domain, configure a named Cloudflare Tunnel pointing to `http://127.0.0.1:8765` and start the server with:
-
-```powershell
-.\bin\gemini-pc-mcp.exe start --public-url https://pc-mcp.yourdomain.com
-```
-
-## Bring your own proxy
-
-If you already expose `127.0.0.1:8765` through Caddy, Nginx, or an SSH tunnel, pass `--public-url`:
-
-```powershell
-.\bin\gemini-pc-mcp.exe start --public-url https://your-public-host.example
-```
-
-`gemini-pc-mcp` uses `--public-url` for its OAuth issuer URL, RFC 9728 metadata, and its strict `Host` header allowlist on `/mcp`.
+- **Tailscale Funnel:** `harmony-mcp start --tunnel tailscale --tray`
+- **ngrok:** `harmony-mcp start --tunnel ngrok [--ngrok-domain your.ngrok-free.app]`
+- **Cloudflare Tunnel:** `harmony-mcp start --tunnel cloudflared`
+- **Custom reverse proxy:** `harmony-mcp start --public-url https://your-host.example`

@@ -1,0 +1,152 @@
+package lan
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestIsAllowedHostFailClosedAndLAN(t *testing.T) {
+	// Default (localhost-only) must reject LAN IPs, .local, .ts.net, and public domains.
+	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+		if !IsAllowedHost(host, "", false, false) {
+			t.Fatalf("expected loopback %q allowed by default", host)
+		}
+	}
+	for _, host := range []string{"192.168.1.42", "10.0.0.5", "172.16.10.2", "100.64.1.2", "my-pc.local", "pc.tail.ts.net", "evil.example.com", "8.8.8.8"} {
+		if IsAllowedHost(host, "", false, false) {
+			t.Fatalf("expected %q REJECTED when LAN/tailnet disabled", host)
+		}
+	}
+
+	// Explicit public URL host is allowed even when LAN is off.
+	if !IsAllowedHost("demo.trycloudflare.com", "demo.trycloudflare.com", false, false) {
+		t.Fatalf("expected explicit public host allowed")
+	}
+
+	// --lan allows RFC1918, CGNAT 100.64/10, .local, and .ts.net, while still rejecting public hosts.
+	for _, host := range []string{"192.168.1.42", "10.20.30.40", "172.16.0.9", "172.31.255.1", "100.100.10.5", "fd12::1", "workstation.local", "pc.tailnet.ts.net"} {
+		if !IsAllowedHost(host, "", true, false) {
+			t.Fatalf("expected %q allowed in LAN mode", host)
+		}
+	}
+	for _, bad := range []string{"8.8.8.8", "172.32.0.1", "100.128.0.1", "evil.com", "evil.ts.net.attacker.com", "bad..local"} {
+		if IsAllowedHost(bad, "", true, false) {
+			t.Fatalf("expected %q REJECTED in LAN mode", bad)
+		}
+	}
+
+	// --tunnel tailscale-serve allows *.ts.net and 100.64/10, while still rejecting LAN RFC1918 and public hosts.
+	for _, host := range []string{"pc.tailnet.ts.net", "100.64.2.3"} {
+		if !IsAllowedHost(host, "", false, true) {
+			t.Fatalf("expected %q allowed in tailnet mode", host)
+		}
+	}
+	for _, bad := range []string{"192.168.1.5", "my-pc.local", "evil.example.com"} {
+		if IsAllowedHost(bad, "", false, true) {
+			t.Fatalf("expected %q REJECTED in tailnet-only mode", bad)
+		}
+	}
+}
+
+func TestEnsureSelfSignedCertAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cert1, fp1, err := EnsureSelfSignedCert(dir, []string{"demo.local"})
+	if err != nil {
+		t.Fatalf("EnsureSelfSignedCert first: %v", err)
+	}
+	if len(cert1.Certificate) == 0 || len(fp1) < 32 {
+		t.Fatalf("unexpected cert/fingerprint: len=%d fp=%q", len(cert1.Certificate), fp1)
+	}
+
+	// Second call reuses persisted certificate with identical SHA-256 fingerprint.
+	_, fp2, err := EnsureSelfSignedCert(dir, []string{"demo.local"})
+	if err != nil {
+		t.Fatalf("EnsureSelfSignedCert second: %v", err)
+	}
+	if fp1 != fp2 {
+		t.Fatalf("expected persistent cert fingerprint %q == %q", fp1, fp2)
+	}
+}
+
+func TestPairURIAndQRRendering(t *testing.T) {
+	uri := BuildPairURI(PairURIParams{
+		URL:         "https://192.168.1.42:8765",
+		PIN:         "482-915",
+		Fingerprint: "abc123XYZ",
+		Handle:      "@pc",
+	})
+	if !strings.HasPrefix(uri, "harmony-mcp://pair?") {
+		t.Fatalf("unexpected scheme in pair URI: %q", uri)
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		t.Fatalf("parse pair URI: %v", err)
+	}
+	q := u.Query()
+	if q.Get("url") != "https://192.168.1.42:8765" || q.Get("pin") != "482-915" || q.Get("fp") != "abc123XYZ" || q.Get("handle") != "pc" {
+		t.Fatalf("unexpected query params: %v", q)
+	}
+
+	termQR, err := RenderTerminalQR(uri)
+	if err != nil {
+		t.Fatalf("RenderTerminalQR: %v", err)
+	}
+	if !strings.Contains(termQR, "█") || strings.Count(termQR, "\n") < 10 {
+		t.Fatalf("terminal QR looks malformed:\n%s", termQR)
+	}
+
+	svgQR, err := RenderSVGQR(uri)
+	if err != nil {
+		t.Fatalf("RenderSVGQR: %v", err)
+	}
+	if !strings.HasPrefix(svgQR, "<svg ") || !strings.Contains(svgQR, "<path d=") {
+		t.Fatalf("SVG QR looks malformed: %q", svgQR[:min(80, len(svgQR))])
+	}
+}
+
+func TestMDNSPacketAndQueryMatching(t *testing.T) {
+	opts := MDNSOptions{
+		InstanceName: "harmony-dev",
+		HostName:     "devbox",
+		Port:         8765,
+		IPs:          []net.IP{net.ParseIP("192.168.1.42")},
+		TXT:          []string{"v=1", "path=/mcp", "tls=1", "fp=testfp", "handle=pc"},
+	}
+
+	pkt := BuildAnnouncementPacket(opts, 120)
+	if len(pkt) < 40 {
+		t.Fatalf("announcement packet too short: %d", len(pkt))
+	}
+	flags := binary.BigEndian.Uint16(pkt[2:4])
+	ancount := binary.BigEndian.Uint16(pkt[6:8])
+	if flags != 0x8400 || ancount != 5 {
+		t.Fatalf("unexpected DNS header flags=0x%x ancount=%d", flags, ancount)
+	}
+	if !bytes.Contains(pkt, []byte("_mcp")) || !bytes.Contains(pkt, []byte("fp=testfp")) {
+		t.Fatalf("expected _mcp and TXT record in mDNS packet")
+	}
+
+	// Build a standard PTR query for _mcp._tcp.local.
+	var q bytes.Buffer
+	_ = binary.Write(&q, binary.BigEndian, uint16(0))
+	_ = binary.Write(&q, binary.BigEndian, uint16(0)) // query
+	_ = binary.Write(&q, binary.BigEndian, uint16(1)) // 1 question
+	_ = binary.Write(&q, binary.BigEndian, uint16(0))
+	_ = binary.Write(&q, binary.BigEndian, uint16(0))
+	_ = binary.Write(&q, binary.BigEndian, uint16(0))
+	q.Write(encodeDNSName("_mcp._tcp.local."))
+	_ = binary.Write(&q, binary.BigEndian, dnsTypePTR)
+	_ = binary.Write(&q, binary.BigEndian, dnsClassIN)
+
+	if !MatchesQuery(q.Bytes(), opts) {
+		t.Fatalf("expected PTR query for _mcp._tcp.local. to match")
+	}
+	// Announcement response should NOT match as a query.
+	if MatchesQuery(pkt, opts) {
+		t.Fatalf("response packet should not match as query")
+	}
+}

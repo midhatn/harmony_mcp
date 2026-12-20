@@ -1,24 +1,31 @@
 # Binaries & build outputs
+bin/
 /bin/
+dist/
 /dist/
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
+harmony-mcp
+gemini-pc-mcp
 
 # Go test & coverage
 *.test
 *.out
 coverage.html
 
-# Local secrets & user config
+# Local secrets, TLS certs & user config
 config.yaml
 config.local.yaml
 .env
 *.jsonl
 state.json
 tokens.dat
+oauth_state.dat
+lan_tls.crt
+lan_tls.key
 
 # IDE & OS
 .vscode/

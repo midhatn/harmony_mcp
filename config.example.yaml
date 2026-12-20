@@ -1,66 +1,74 @@
-# gemini-pc-mcp configuration
-# Copy to %LOCALAPPDATA%\gemini-pc-mcp\config.yaml (or pass --config path/to/config.yaml)
+# Harmony MCP configuration
+# Copy to %LOCALAPPDATA%\harmony-mcp\config.yaml (or ~/.config/harmony-mcp/config.yaml)
+# or pass --config path/to/config.yaml
 
 server:
-  # Local bind address. Always keep on loopback (127.0.0.1) and expose via an HTTPS tunnel.
+  # Local bind address (default 127.0.0.1; --lan binds 0.0.0.0 with self-signed ECDSA TLS + _mcp._tcp mDNS)
   host: "127.0.0.1"
   port: 8765
-  # Optional fixed public HTTPS URL (e.g., from a permanent Cloudflare Tunnel or reverse proxy).
-  # Leave empty when using --tunnel ngrok or --tunnel cloudflared (auto-detected).
+  # Enable zero-cloud private LAN HTTPS + mDNS + QR pairing
+  lan: false
+  # Harmony handle encoded in QR & mDNS ("pc", "mac", or "server")
+  handle: "pc"
+  # Hide desktop GUI/window tools and disable overlay/tray (auto-enabled on headless Linux)
+  headless: false
+  # Optional stateful Streamable HTTP sessions (default false for stateless compatibility)
+  stateful: false
+  # Optional fixed external HTTPS URL (auto-detected when using --tunnel)
   public_url: ""
 
 tunnel:
-  # Auto-launch tunnel provider: "none", "ngrok", "cloudflared", or "tailscale"
+  # Auto-launch HTTPS tunnel: "none", "tailscale-serve" (private tailnet), "tailscale" (public Funnel), "ngrok", "cloudflared"
   provider: "none"
-  # Optional fixed ngrok domain (e.g., "my-pc.ngrok-free.app") if you have one claimed.
+  # Optional fixed ngrok domain (e.g. "my-pc.ngrok-free.app")
   ngrok_domain: ""
 
 auth:
-  # Optional persistent passphrase required on the OAuth consent page.
-  # If empty, a fresh random 6-digit Pairing PIN is generated on every start.
+  # Optional persistent passphrase; leave empty for a fresh single-use 6-digit Pairing PIN on every start
   passphrase: ""
-  # Access token lifetime (short-lived, automatically refreshed via rotating refresh tokens)
   access_token_ttl: "15m"
-  # Refresh token lifetime
   refresh_token_ttl: "720h" # 30 days
-  # Allow RFC 7591 Dynamic Client Registration (required for Gemini web/mobile Connected Apps)
   allow_dcr: true
-  # Optional static OAuth client credentials (if using Gemini's Advanced OAuth fields)
   static_client_id: ""
   static_client_secret: ""
 
 policy:
   # Permission profile: "full" | "balanced" | "readonly"
-  # "full" grants complete terminal, filesystem, GUI, window, and system control.
   profile: "full"
-  # Maximum tool calls per minute (0 = unlimited)
   rate_limit_per_min: 120
-  # Default shell command timeout in seconds
   default_shell_timeout_sec: 60
-  # Maximum shell output bytes returned inline before truncating and spilling to a temp file
   max_output_bytes: 32768
-  # Optional list of disabled tool names
   disabled_tools: []
-  # Optional path restrictions (empty = unrestricted in "full" profile)
   allowed_paths: []
   denied_paths: []
-  # Audit log path (empty = default %LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl)
+  # Audit log path (empty = default %LOCALAPPDATA%\harmony-mcp\audit.jsonl)
   audit_log_path: ""
 
 ui:
-  # Show a glowing click-through screen border while Gemini is controlling your PC
   overlay_enabled: true
-  # When to show the overlay: "gui" (only during screen/mouse/keyboard/UI tools, default) or "all" (every tool call)
-  overlay_mode: "gui"
-  # Hide the glowing inset border and status pill from screenshots and screen recordings (default false)
+  overlay_mode: "gui" # "gui" (only during screen/input/UI tools) or "all"
   hide_overlay_in_capture: false
-  # Smoothly animate mouse movement instead of teleporting the cursor
   smooth_mouse: true
-  # Show a Windows system tray icon in the taskbar (or pass --tray)
   tray_enabled: false
-  # Hex color for the glowing inset border (default cobalt blue)
   border_color: "#1D6BF3"
-  # Glow edge thickness in pixels (4 to 32)
   border_thickness: 10
-  # Seconds of inactivity before automatically hiding the overlay
   idle_hide_sec: 7
+
+hub:
+  enabled: false
+  # Optional paths to standard Claude Desktop / Cursor / Gemini CLI mcpServers JSON files
+  config_files: []
+  # Auto-reap idle stdio subprocesses after 5 minutes (re-spawned transparently on next call)
+  idle_shutdown_sec: 300
+  # Example local stdio MCP servers exposed via 3-tool meta-router AND /mcp/s/{name}:
+  servers: {}
+  # servers:
+  #   git:
+  #     command: uvx
+  #     args: ["mcp-server-git", "--repository", "."]
+  #     description: "Local Git repository tools"
+  #     lazy_start: true
+  #     timeout_sec: 30
+  #     tool_filter:
+  #       mode: allow
+  #       list: ["git_status", "git_diff", "git_log"]

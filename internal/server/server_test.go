@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,17 +11,19 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/internal/auth"
+	"github.com/midhatn/harmony_mcp/internal/config"
+	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/policy"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
 func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
@@ -96,39 +99,44 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 		t.Fatalf("expected >= 24 Phase 1+2 tools, got %d", len(listRes.Tools))
 	}
 
-	// Test screen_info & screen_capture (native Windows GDI JPEG).
-	dispRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "screen_info",
-		Arguments: map[string]any{},
-	})
-	if err != nil || dispRes.IsError {
-		t.Fatalf("screen_info failed: err=%v res=%+v", err, dispRes)
-	}
+	// Test screen_info, screen_capture & window_list on Windows desktop.
+	if runtime.GOOS == "windows" {
+		dispRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "screen_info",
+			Arguments: map[string]any{},
+		})
+		if err != nil || dispRes.IsError {
+			t.Fatalf("screen_info failed: err=%v res=%+v", err, dispRes)
+		}
 
-	capRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "screen_capture",
-		Arguments: map[string]any{"max_width": 640, "quality": 60},
-	})
-	if err != nil || capRes.IsError {
-		t.Fatalf("screen_capture failed: err=%v res=%+v", err, capRes)
-	}
-	if len(capRes.Content) < 2 {
-		t.Fatalf("expected ImageContent + TextContent from screen_capture, got %d items", len(capRes.Content))
-	}
+		capRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "screen_capture",
+			Arguments: map[string]any{"max_width": 640, "quality": 60},
+		})
+		if err != nil || capRes.IsError {
+			t.Fatalf("screen_capture failed: err=%v res=%+v", err, capRes)
+		}
+		if len(capRes.Content) < 2 {
+			t.Fatalf("expected ImageContent + TextContent from screen_capture, got %d items", len(capRes.Content))
+		}
 
-	// Test window_list.
-	winRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "window_list",
-		Arguments: map[string]any{},
-	})
-	if err != nil || winRes.IsError {
-		t.Fatalf("window_list failed: err=%v res=%+v", err, winRes)
+		winRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "window_list",
+			Arguments: map[string]any{},
+		})
+		if err != nil || winRes.IsError {
+			t.Fatalf("window_list failed: err=%v res=%+v", err, winRes)
+		}
 	}
 
 	// Test interactive shell session lifecycle.
+	shellName := "sh"
+	if runtime.GOOS == "windows" {
+		shellName = "cmd"
+	}
 	startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_session_start",
-		Arguments: map[string]any{"shell": "cmd"},
+		Arguments: map[string]any{"shell": shellName},
 	})
 	if err != nil || startRes.IsError {
 		t.Fatalf("shell_session_start failed: err=%v res=%+v", err, startRes)
@@ -619,9 +627,13 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 
 	startSession := func() string {
 		t.Helper()
+		sh := "sh"
+		if runtime.GOOS == "windows" {
+			sh = "cmd"
+		}
 		startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "shell_session_start",
-			Arguments: map[string]any{"shell": "cmd"},
+			Arguments: map[string]any{"shell": sh},
 		})
 		if err != nil || startRes.IsError {
 			t.Fatalf("shell_session_start failed: err=%v res=%+v", err, startRes)
@@ -668,9 +680,13 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 			Arguments: map[string]any{"session_id": pollID},
 		})
 	}()
+	delayCmd := "sleep 1 && echo poll-ready"
+	if runtime.GOOS == "windows" {
+		delayCmd = "ping -n 2 127.0.0.1 >nul & echo poll-ready"
+	}
 	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_session_send",
-		Arguments: map[string]any{"session_id": pollID, "input": "ping -n 2 127.0.0.1 >nul & echo poll-ready", "wait_ms": 50},
+		Arguments: map[string]any{"session_id": pollID, "input": delayCmd, "wait_ms": 50},
 	}); err != nil || res.IsError {
 		t.Fatalf("shell_session_send delayed command failed: err=%v res=%+v", err, res)
 	}
@@ -689,5 +705,322 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 	pollRaw, _ := json.Marshal(pollRes.StructuredContent)
 	if !strings.Contains(string(pollRaw), "poll-ready") {
 		t.Fatalf("expected buffered poll-ready output, got %s", string(pollRaw))
+	}
+}
+
+func TestAllowedHostMiddlewareLANAndTailnet(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, _ := policy.New(cfg.Policy)
+	defer pol.Close()
+	store, _ := auth.NewStore("")
+	authSrv, _ := auth.NewServer(auth.Options{Config: cfg.Auth, PolicyProfile: cfg.Policy.Profile, Store: store})
+	mcpSrv := NewMCPServer(tools.Dependencies{Policy: pol, Platform: platform.New(), Transport: "http"})
+
+	// Default handler rejects RFC1918 Host headers (fail-closed!).
+	strictH := NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, HTTPOptions{})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req.Host = "192.168.1.42:8765"
+	rec := httptest.NewRecorder()
+	strictH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for LAN host when AllowLAN=false, got %d", rec.Code)
+	}
+
+	// LAN-enabled handler passes allowedHostMiddleware for RFC1918, CGNAT, .local, .ts.net (reaching Bearer 401),
+	// while still rejecting public attacker domains with 403!
+	lanH := NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, HTTPOptions{AllowLAN: true, AllowTailnet: true})
+	for _, host := range []string{"192.168.1.42:8765", "10.0.0.8:8765", "100.64.1.9:8765", "workstation.local:8765", "pc.tailnet.ts.net"} {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+		r.Host = host
+		w := httptest.NewRecorder()
+		lanH.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected host %q to pass host allowlist and reach Bearer 401, got %d", host, w.Code)
+		}
+	}
+	badReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	badReq.Host = "attacker.example.com"
+	badRec := httptest.NewRecorder()
+	lanH.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for public domain even when AllowLAN=true, got %d", badRec.Code)
+	}
+}
+
+func TestControlSSEPauseCancelAllAndQRSVG(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, _ := policy.New(cfg.Policy)
+	defer pol.Close()
+
+	store, _ := auth.NewStore("")
+	authSrv, _ := auth.NewServer(auth.Options{Config: cfg.Auth, PolicyProfile: cfg.Policy.Profile, Store: store})
+	events := NewEventBroker()
+	tracker := tools.NewExecutionTracker()
+	pol.SetOnPauseChange(func(paused bool) {
+		events.PublishPause(paused)
+	})
+
+	var cancelHookCalled bool
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Tracker:   tracker,
+	})
+	handler := NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, HTTPOptions{
+		AllowLAN:       true,
+		LANURL:         "https://192.168.1.50:8765",
+		TLSFingerprint: "test-fp-123",
+		Handle:         "pc",
+		Events:         events,
+		Tracker:        tracker,
+		OnCancelAll:    func() { cancelHookCalled = true },
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// 1. Loopback /api/qr.svg serves a valid SVG QR code.
+	qrResp, err := http.Get(ts.URL + "/api/qr.svg")
+	if err != nil {
+		t.Fatalf("GET /api/qr.svg: %v", err)
+	}
+	var qrBuf bytes.Buffer
+	_, _ = qrBuf.ReadFrom(qrResp.Body)
+	qrResp.Body.Close()
+	if qrResp.StatusCode != http.StatusOK || !strings.Contains(qrBuf.String(), "<svg ") {
+		t.Fatalf("unexpected /api/qr.svg response: status=%d body=%q", qrResp.StatusCode, qrBuf.String()[:min(80, qrBuf.Len())])
+	}
+
+	// 2. Pair via POST /oauth/pair to get a Bearer token.
+	pin, _ := authSrv.PairingSecret()
+	pairBody, _ := json.Marshal(map[string]any{"pin": pin, "client_name": "Harmony Android"})
+	pairResp, err := http.Post(ts.URL+"/oauth/pair", "application/json", bytes.NewReader(pairBody))
+	if err != nil || pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /oauth/pair failed: err=%v resp=%+v", err, pairResp)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&tok)
+	pairResp.Body.Close()
+
+	// 3. Connect Bearer-authenticated GET /api/v1/events SSE stream!
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/events: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for /api/v1/events, got %d", sseResp.StatusCode)
+	}
+
+	evCh := make(chan ControlEvent, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "data: ") {
+				var ev ControlEvent
+				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) == nil {
+					evCh <- ev
+				}
+			}
+		}
+	}()
+
+	// Initial "connected" event arrives immediately.
+	select {
+	case ev := <-evCh:
+		if ev.Type != "connected" {
+			t.Fatalf("expected connected SSE event first, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for connected SSE event")
+	}
+
+	// 4. POST /api/v1/control pause -> flips policy and broadcasts pause_changed SSE!
+	ctrlReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/control", strings.NewReader(`{"action":"pause"}`))
+	ctrlReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	ctrlReq.Header.Set("Content-Type", "application/json")
+	ctrlResp, err := http.DefaultClient.Do(ctrlReq)
+	if err != nil || ctrlResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/control pause failed: err=%v resp=%+v", err, ctrlResp)
+	}
+	ctrlResp.Body.Close()
+	if !pol.Paused() {
+		t.Fatalf("expected pol.Paused() == true after control pause")
+	}
+	select {
+	case ev := <-evCh:
+		if ev.Type != "pause_changed" || ev.Paused == nil || !*ev.Paused {
+			t.Fatalf("expected pause_changed(true) SSE event, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for pause_changed SSE event")
+	}
+
+	// 5. POST /api/v1/control cancel_all cancels tracked active jobs + invokes OnCancelAll!
+	jobCtx, jobDone := tracker.Start(context.Background())
+	defer jobDone()
+
+	cancelReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/control", strings.NewReader(`{"action":"cancel_all"}`))
+	cancelReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	cancelReq.Header.Set("Content-Type", "application/json")
+	cancelResp, err := http.DefaultClient.Do(cancelReq)
+	if err != nil || cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/control cancel_all failed: err=%v resp=%+v", err, cancelResp)
+	}
+	cancelResp.Body.Close()
+
+	select {
+	case <-jobCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected tracked job context to be cancelled by cancel_all")
+	}
+	if !cancelHookCalled {
+		t.Fatalf("expected OnCancelAll hook to be called")
+	}
+}
+
+func TestLiveProgressNotificationsOnShellAndBatch(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, _ := policy.New(cfg.Policy)
+	defer pol.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Headless:  true,
+	})
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := mcpSrv.Connect(ctx, st, nil); err != nil {
+		t.Fatalf("srv.Connect: %v", err)
+	}
+
+	var mu sync.Mutex
+	var got []*mcp.ProgressNotificationParams
+	client := mcp.NewClient(&mcp.Implementation{Name: "progress-test", Version: "1.0.0"}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			mu.Lock()
+			got = append(got, req.Params)
+			mu.Unlock()
+		},
+	})
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer sess.Close()
+
+	// shell_exec emits notifications/progress when progressToken is provided.
+	shParams := &mcp.CallToolParams{
+		Name:      "shell_exec",
+		Arguments: map[string]any{"command": "echo live-progress-ok"},
+	}
+	shParams.SetProgressToken("tok-sh-1")
+	res, err := sess.CallTool(ctx, shParams)
+	if err != nil || res.IsError {
+		t.Fatalf("shell_exec failed: err=%v res=%+v", err, res)
+	}
+
+	// batch_read emits determinate progress for each step.
+	brParams := &mcp.CallToolParams{
+		Name: "batch_read",
+		Arguments: map[string]any{
+			"calls": []map[string]any{
+				{"tool": "system_info", "args": map[string]any{}},
+				{"tool": "system_info", "args": map[string]any{}},
+			},
+		},
+	}
+	brParams.SetProgressToken("tok-br-1")
+	brRes, err := sess.CallTool(ctx, brParams)
+	if err != nil || brRes.IsError {
+		t.Fatalf("batch_read failed: err=%v res=%+v", err, brRes)
+	}
+
+	mu.Lock()
+	var shCount, brCount int
+	for _, p := range got {
+		switch p.ProgressToken {
+		case "tok-sh-1":
+			shCount++
+		case "tok-br-1":
+			brCount++
+		}
+	}
+	mu.Unlock()
+
+	if shCount < 1 {
+		t.Fatalf("expected >= 1 shell_exec progress notifications, got %d", shCount)
+	}
+	if brCount < 2 {
+		t.Fatalf("expected >= 2 batch_read progress notifications, got %d", brCount)
+	}
+}
+
+func TestHeadlessModeHidesDesktopGUITools(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, _ := policy.New(cfg.Policy)
+	defer pol.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Headless:  true,
+	})
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := mcpSrv.Connect(ctx, st, nil); err != nil {
+		t.Fatalf("srv.Connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "headless-test", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer sess.Close()
+
+	listRes, err := sess.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, tl := range listRes.Tools {
+		seen[tl.Name] = true
+	}
+
+	// All 9+ Windows GUI / window tools must be hidden in --headless mode.
+	for _, hidden := range []string{
+		"screen_info", "screen_capture", "mouse_action", "keyboard_action",
+		"gui_batch", "ui_inspect", "ui_click", "window_list", "window_manage", "app_launch",
+	} {
+		if seen[hidden] {
+			t.Fatalf("--headless mode must hide GUI tool %q", hidden)
+		}
+	}
+
+	// Core server tools must stay available!
+	for _, visible := range []string{
+		"shell_exec", "shell_session_start", "process_list", "process_kill",
+		"fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "fs_manage",
+		"system_info", "batch_read", "batch",
+	} {
+		if !seen[visible] {
+			t.Fatalf("--headless mode must keep core tool %q", visible)
+		}
 	}
 }

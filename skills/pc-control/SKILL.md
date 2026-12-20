@@ -1,44 +1,31 @@
 ---
 name: pc-control
-description: Operating playbook for the gemini-pc-mcp Windows server (PC Control connector). Use whenever controlling the user's Windows PC, reading or editing local files, running shell commands, managing windows, automating desktop apps, or running scheduled PC checkups.
+description: Operating playbook for Harmony MCP (harmony-mcp). Use whenever controlling the user's PC/Mac/server, reading or editing local files, running shell commands, automating desktop apps with Set-of-Mark vision, or routing calls through the embedded stdio MCP Hub.
 ---
 
-# PC Control (`gemini-pc-mcp`) playbook
+# Harmony MCP (`harmony-mcp`) Playbook
 
-Follow these rules whenever using the `PC Control` MCP connector so tasks finish in fewer turns, stay accurate on real Windows UIs, and avoid wasting model limits.
+Follow these rules so tasks finish in fewer turns, stay within mobile VLM visual-token budgets, and stay safe on real desktops and servers.
 
-## 1. Use silent tools first, GUI only when needed
+## 1. Silent tools first, vision only when needed
 
-- If a task only needs files, code, logs, system stats, running processes, clipboard text, or terminal output, use `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage`, `shell_exec`, `shell_session_*`, `process_list`, `process_kill`, `system_info`, and `clipboard_*`.
-- Never open File Explorer or Notepad just to read, search, or edit a file on disk.
-- Only use visual GUI tools (`screen_capture`, `ui_inspect`, `ui_click`, `mouse_action`, `keyboard_action`, `gui_batch`) when the user wants desktop interaction or the target app has no CLI/file interface.
+- Use `fs_*`, `shell_exec`, `shell_session_*`, `process_*`, `system_info`, and `clipboard_*` whenever a task does not require visual desktop interaction.
+- Use `hub_list_servers` -> `hub_search_tools` -> `hub_call` whenever a local stdio MCP server (Git, Playwright, Chrome DevTools, Obsidian, Blender, SQLite, etc.) can handle the task directly without pixel clicking.
 
-## 2. Batch calls to save turns and latency
+## 2. Batch calls to save turns
 
-- **Multiple reads -> `batch_read`:** Whenever you need 2 or more read-only calls (for example `screen_info` + `window_list` + `system_info`, or `fs_list` + `fs_read`, or `window_list` + `ui_inspect`), combine them into one `batch_read` call (`calls: [{"tool": "...", "args": {...}}]`). `batch_read` runs without write approval prompts.
-- **Multiple writes or window actions -> `batch`:** Combine independent writes, edits, or window tiling calls (such as two `window_manage` calls or several `fs_edit` calls) into one `batch` call. Set `stop_on_error: true` when later calls depend on earlier ones. Never nest `batch` or `batch_read`.
-- **Multi-step GUI -> `gui_batch`:** Chain `ui_click`, `ui_wait`, `click`, `type_text`, `key_combo`, `key_press`, and `sleep` into one `gui_batch` call, and set `capture_after: true` to inspect the updated screen in the same turn instead of making a separate `screen_capture` call.
+- Combine multiple independent read-only calls into `batch_read`.
+- Combine multiple edits, writes, or window moves into `batch` (`stop_on_error: true` when order matters).
+- Chain multi-step GUI sequences in `gui_batch` using `som_click` or `ui_click`, ending with `capture_after: true`.
 
-## 3. Prefer Windows UI Automation over blind pixel clicks
+## 3. Mobile-VLM Perception Ladder
 
-- Call `ui_inspect` with `interactive_only: true` (and `window_handle` or `query` when you know the target window or button label) to get exact control names and coordinates.
-- Prefer `ui_click` (or `{"type": "ui_click", ...}` inside `gui_batch`) over raw `x, y` clicks whenever the element is exposed in the UIA tree.
-- Fall back to `screen_capture` + `mouse_action` for custom-drawn views (web pages, canvas apps, games, or Electron windows with minimal UIA trees). Use the coordinate mapping returned by `screen_capture` / `screen_info`. If your client omits screenshot pixels and only shows metadata, rely on `ui_inspect` plus `Ctrl+A` / `Ctrl+C` + `clipboard_get` (restoring the previous clipboard afterward) to read page text cleanly.
+1. Call `ui_inspect(format="compact")` first for fast, low-token (~4x smaller) control discovery.
+2. When vision is needed, call `screen_capture(target_tokens=112, som=true, compact=true, skip_if_unchanged=true)` to stay within 64–128 visual tokens, skip unchanged frames at 0 image bytes, and receive crisp `[1]..[N]` Set-of-Mark targets.
+3. Click targets directly via `ui_click(som_id=k)` or `gui_batch` step `{"type": "som_click", "som_id": k}`.
+4. For tiny error traces or dense/Arabic text, call `screen_capture(zoom_som_id=k)` for a 1:1 native-resolution ROI crop.
 
-## 4. Window focus, tiling, and typing hygiene
+## 4. Safety and verification
 
-- Always focus the target window (`window_manage` with `action: "focus"`) before sending keyboard input so keystrokes never land in the Gemini app window.
-- When tiling two apps side-by-side, read the monitor dimensions from `screen_info` (subtract about 48 px for the taskbar), then `move_resize` the left window (`x: 0, y: 0, width: W/2, height: H-48`) and right window (`x: W/2, y: 0, width: W/2, height: H-48`).
-- For large text blocks, prefer `fs_write` / `fs_edit` on the file directly, or `clipboard_set` followed by `Ctrl+V` when pasting into a GUI editor.
-
-## 5. Interactive shells, phone control, and scheduled tasks
-
-- Use `shell_exec` for short one-shot commands. Use `shell_session_start`, `shell_session_send`, and `shell_session_close` for persistent terminal state, interactive prompts, or dev servers.
-- When running from mobile or inside a scheduled Gemini task (for example checking a build, inspecting an Antigravity or IDE session, or resuming work after a limit reset), start with silent checks (`window_list`, `process_list`, `fs_read`, `shell_exec`) before taking screenshots or moving the mouse.
-- Call `notify` with a brief summary at the end of long or scheduled tasks. `notify` also hides the glowing screen-edge border right away.
-
-## 6. Safety and verification
-
-- Keep deletes reversible: `fs_manage` sends deleted files to the Windows Recycle Bin by default. Never pass `permanent: true` unless the user explicitly asks for permanent deletion.
-- Do not run destructive shell commands, kill system processes, or trigger `system_power` (`sleep` / `lock`) unless the user asked for it.
-- Verify the result (command output, `capture_after: true`, or reading back the modified lines) before reporting completion. State exact file paths, values, or errors plainly.
+- Keep deletes reversible (`use_recycle_bin: true` default on Windows).
+- Verify results after edits, shell builds, or GUI batches and report exact paths, outputs, or errors plainly.

@@ -20,7 +20,7 @@ import (
 
 // Options configures a tunnel session.
 type Options struct {
-	Provider    string // "none", "ngrok", "cloudflared", "tailscale"
+	Provider    string // "none", "ngrok", "cloudflared", "tailscale", "tailscale-serve"
 	LocalAddr   string // e.g. "127.0.0.1:8765"
 	NgrokDomain string // optional static ngrok domain
 }
@@ -51,6 +51,8 @@ func Start(ctx context.Context, opts Options) (Tunnel, error) {
 		return startCloudflared(ctx, opts)
 	case "tailscale":
 		return startTailscale(ctx, opts)
+	case "tailscale-serve":
+		return startTailscaleServe(ctx, opts)
 	default:
 		return nil, fmt.Errorf("unsupported tunnel provider %q", opts.Provider)
 	}
@@ -93,7 +95,7 @@ func findBinary(name string) (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("%s binary not found in PATH or beside gemini-pc-mcp", name)
+	return "", fmt.Errorf("%s binary not found in PATH or beside harmony-mcp", name)
 }
 
 func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
@@ -216,7 +218,7 @@ var tryCloudflareRx = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.
 func startCloudflared(ctx context.Context, opts Options) (Tunnel, error) {
 	bin, err := findBinary("cloudflared")
 	if err != nil {
-		return nil, errors.New("cloudflared binary not found in PATH or beside gemini-pc-mcp — install cloudflared or use --tunnel ngrok")
+		return nil, errors.New("cloudflared binary not found in PATH or beside harmony-mcp — install cloudflared or use --tunnel tailscale-serve")
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())
@@ -289,7 +291,7 @@ var (
 	tsActivateRx = regexp.MustCompile(`https://login\.tailscale\.com/\S+`)
 )
 
-func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
+func findTailscaleBinary() (string, error) {
 	bin, err := findBinary("tailscale")
 	if err != nil && runtime.GOOS == "windows" {
 		if _, statErr := os.Stat(`C:\Program Files\Tailscale\tailscale.exe`); statErr == nil {
@@ -298,7 +300,122 @@ func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
 		}
 	}
 	if err != nil {
-		return nil, errors.New("tailscale binary not found in PATH or C:\\Program Files\\Tailscale — install Tailscale first")
+		return "", errors.New("tailscale binary not found in PATH or C:\\Program Files\\Tailscale — install Tailscale first")
+	}
+	return bin, nil
+}
+
+// DetectTailscaleDNSName queries `tailscale status --json` and returns https://<node>.<tailnet>.ts.net if active.
+func DetectTailscaleDNSName(ctx context.Context) string {
+	bin, err := findTailscaleBinary()
+	if err != nil {
+		return ""
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(qCtx, bin, "status", "--json").Output()
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		BackendState string `json:"BackendState"`
+		Self         struct {
+			DNSName string `json:"DNSName"`
+		} `json:"Self"`
+	}
+	if json.Unmarshal(out, &st) != nil || st.BackendState != "Running" {
+		return ""
+	}
+	dns := strings.TrimRight(strings.TrimSpace(st.Self.DNSName), ".")
+	if dns == "" || !strings.HasSuffix(dns, ".ts.net") {
+		return ""
+	}
+	return "https://" + dns
+}
+
+func startTailscaleServe(ctx context.Context, opts Options) (Tunnel, error) {
+	bin, err := findTailscaleBinary()
+	if err != nil {
+		return nil, err
+	}
+
+	procCtx, cancel := context.WithCancel(context.Background())
+	// Private tailnet-only HTTPS via `tailscale serve` (never publicly exposed to the internet).
+	cmd := exec.CommandContext(procCtx, bin, "serve", "--https=443", "http://"+opts.LocalAddr)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, fmt.Errorf("start tailscale serve: %w", err)
+	}
+
+	urlCh := make(chan string, 1)
+	errCh := make(chan string, 2)
+	scan := func(r io.Reader) {
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			line := sc.Text()
+			if match := tsURLRx.FindString(line); match != "" {
+				select {
+				case urlCh <- strings.TrimRight(match, "/"):
+				default:
+				}
+			}
+			if act := tsActivateRx.FindString(line); act != "" {
+				select {
+				case errCh <- "Tailscale Serve is not enabled on your tailnet yet. Open this URL to enable it, then retry: " + act:
+				default:
+				}
+			}
+		}
+	}
+	go scan(stdout)
+	go scan(stderr)
+
+	pt := &procTunnel{provider: "tailscale-serve", cmd: cmd, cancel: cancel}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer waitCancel()
+
+	// Fallback check via `tailscale status --json` after brief startup delay in case CLI output is terse.
+	go func() {
+		select {
+		case <-time.After(1500 * time.Millisecond):
+			if u := DetectTailscaleDNSName(waitCtx); u != "" {
+				select {
+				case urlCh <- u:
+				default:
+				}
+			}
+		case <-waitCtx.Done():
+		}
+	}()
+
+	select {
+	case pubURL := <-urlCh:
+		pt.publicURL = pubURL
+		return pt, nil
+	case msg := <-errCh:
+		_ = pt.Close()
+		return nil, errors.New(msg)
+	case <-waitCtx.Done():
+		_ = pt.Close()
+		return nil, errors.New("timed out waiting for tailscale serve URL (ensure Tailscale is signed in and HTTPS certs are enabled on your tailnet)")
+	}
+}
+
+func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
+	bin, err := findTailscaleBinary()
+	if err != nil {
+		return nil, err
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())

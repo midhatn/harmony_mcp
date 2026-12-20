@@ -1,0 +1,13 @@
+Harmony MCP
+Copyright (c) 2026 midhatn
+
+This project is derived from gemini-pc-mcp:
+  https://github.com/Waddah0-0/gemini-pc-mcp
+  Copyright (c) 2026 Waddah Ali (Waddah0-0)
+  Licensed under the MIT License (see LICENSE).
+
+Major additions in Harmony MCP include zero-cloud private LAN TLS + mDNS + QR
+pairing, Tailscale Serve private tailnet integration, Mobile-VLM Set-of-Mark
+and dHash frame deduplication perception, live MCP progress notifications with
+Win32 Job Object process-tree cleanup, bidirectional SSE control sync, an
+embedded stdio MCP Hub, and cross-platform --headless server support.

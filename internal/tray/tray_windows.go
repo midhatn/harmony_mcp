@@ -79,6 +79,7 @@ const (
 	cmdDashboard   = 1002
 	cmdCopyURL     = 1003
 	cmdCopyPIN     = 1004
+	cmdCopyPairURI = 1006
 	cmdQuit        = 1005
 
 	syncTimerID  = 1
@@ -215,7 +216,7 @@ func (t *winTray) runLoop() {
 	defer close(t.doneCh)
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	className, _ := windows.UTF16PtrFromString("GeminiPCMCPTrayWindow")
+	className, _ := windows.UTF16PtrFromString("HarmonyMCPTrayWindow")
 	wndProc := syscall.NewCallback(trayWndProc)
 
 	wc := wndClassExW{
@@ -226,7 +227,7 @@ func (t *winTray) runLoop() {
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	title, _ := windows.UTF16PtrFromString("gemini-pc-mcp tray")
+	title, _ := windows.UTF16PtrFromString("Harmony MCP tray")
 	t.hwnd, _, _ = procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
@@ -338,10 +339,10 @@ func (t *winTray) updateNotifyIcon(action uintptr, paused bool) {
 	nid.Flags = nifMessage | nifIcon | nifTip
 	nid.CallbackMessage = wmTrayCallback
 
-	tip := "gemini-pc-mcp - Active (right-click for controls)"
+	tip := "Harmony MCP - Active (right-click for controls)"
 	nid.Icon = t.iconActive
 	if paused {
-		tip = "gemini-pc-mcp - PAUSED (kill-switch engaged)"
+		tip = "Harmony MCP - PAUSED (kill-switch engaged)"
 		nid.Icon = t.iconPaused
 	}
 	u16, _ := windows.UTF16FromString(tip)
@@ -361,19 +362,22 @@ func (t *winTray) showContextMenu() {
 		paused = t.cb.IsPaused()
 	}
 
-	header := "gemini-pc-mcp  (Active)"
+	header := "Harmony MCP  (Active)"
 	pauseLabel := "Pause Remote Access"
 	if paused {
-		header = "gemini-pc-mcp  (PAUSED)"
+		header = "Harmony MCP  (PAUSED)"
 		pauseLabel = "Resume Remote Access"
 	}
 
 	appendMenuItem(menu, mfGrayed|mfString, 0, header)
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdPauseToggle, pauseLabel)
-	appendMenuItem(menu, mfString, cmdDashboard, "Open Control Dashboard")
+	appendMenuItem(menu, mfString, cmdDashboard, "Open Control Dashboard & QR")
 	appendMenuItem(menu, mfString, cmdCopyURL, "Copy MCP URL")
 	appendMenuItem(menu, mfString, cmdCopyPIN, "Copy Pairing PIN")
+	if t.cb.CopyPairURI != nil {
+		appendMenuItem(menu, mfString, cmdCopyPairURI, "Copy Pairing QR URI")
+	}
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdQuit, "Quit")
 
@@ -410,6 +414,10 @@ func (t *winTray) showContextMenu() {
 	case cmdCopyPIN:
 		if t.cb.CopyPIN != nil {
 			go t.cb.CopyPIN()
+		}
+	case cmdCopyPairURI:
+		if t.cb.CopyPairURI != nil {
+			go t.cb.CopyPairURI()
 		}
 	case cmdQuit:
 		if t.cb.Quit != nil {

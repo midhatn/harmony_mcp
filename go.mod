@@ -1,10 +1,11 @@
-module github.com/Waddah0-0/gemini-pc-mcp
+module github.com/midhatn/harmony_mcp
 
 go 1.27.0
 
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.9.1
+	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 )

@@ -1,26 +1,19 @@
-# Security model
+# Security Model
 
-Exposing full shell, file, and GUI control of your personal computer over an HTTPS tunnel is high risk. `gemini-pc-mcp` is built with the assumption that your public tunnel URL will be discovered and probed by automated internet scanners (newly issued Let's Encrypt certificates are published to Certificate Transparency logs within seconds).
+`harmony-mcp` is designed for zero-cloud local-first security by default, while remaining safe when exposed through private Tailscale Serve or public HTTPS tunnels.
 
-## What protects your machine
+## Core Protections
 
-1. **Loopback-only binding.** The HTTP server binds to `127.0.0.1` by default and never listens on `0.0.0.0` unless you explicitly change `server.host`.
-2. **OAuth 2.1 on `/mcp`.** Every request to `/mcp` without a valid bearer token gets `401 Unauthorized`. Tokens are opaque 256-bit random values stored only as SHA-256 hashes, bound to the server's RFC 8707 resource URL, with short 15-minute access token lifetimes and single-use rotating refresh tokens.
-3. **Pairing PIN / passphrase gate.** Even if someone finds your tunnel URL and registers an OAuth client via RFC 7591, they cannot complete `/oauth/authorize` without the 6-digit pairing PIN printed in your terminal (or your configured passphrase). Verification uses constant-time comparison, adds a 500 ms delay on failure, and invalidates the pending auth request after 5 wrong guesses.
-4. **Encrypted token storage.** On Windows, `%LOCALAPPDATA%\gemini-pc-mcp\oauth_state.dat` is encrypted with Windows DPAPI (`CryptProtectData`), bound to your Windows user account.
-5. **DNS-rebinding protection.** `/mcp` enforces a strict `Host` header allowlist permitting only loopback hosts (`127.0.0.1`, `localhost`, `::1`) and the exact hostname of your active tunnel (`public_url`).
-6. **Loopback-only admin UI.** `/ui`, `/api/status`, `/api/pause`, and `/api/revoke` reject any request that carries proxy headers (`X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`) or comes from a non-loopback address or `Host` header.
-7. **Kill-switch and audit trail.** You can pause all tool execution instantly from `http://127.0.0.1:8765/ui`, revoke every client and token with `gemini-pc-mcp revoke`, or kill the process with `Ctrl+C`. Every call is written to `%LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl`.
+1. **Fail-closed host allowlist & binding.** By default, `harmony-mcp` binds to `127.0.0.1:8765` and rejects every non-loopback `Host` header (`403 Forbidden`) except an explicitly configured `public_url` hostname. Enabling `--lan` permits RFC 1918 LAN IPs (`10/8`, `172.16/12`, `192.168/16`), Tailscale CGNAT (`100.64/10`), `*.local`, and `*.ts.net` while continuing to block public internet domains against DNS rebinding.
+2. **TOFU LAN TLS pinning.** `--lan` generates a persistent ECDSA P-256 TLS certificate and embeds its SHA-256 fingerprint (`fp`) in the pairing QR code and mDNS TXT record so Harmony Android verifies the exact host certificate without third-party CAs.
+3. **OAuth 2.1 + single-use Pairing PIN.** Every request to `/mcp`, `/mcp/s/{name}`, `/api/v1/events`, and `/api/v1/control` requires a valid OAuth 2.1 Bearer token (`401 Unauthorized` otherwise). Pairing via either `POST /oauth/pair` or `/oauth/authorize` uses constant-time PIN comparison, brute-force rate limiting, and **immediately rotates the random 6-digit PIN after one successful pairing**.
+4. **Encrypted token storage.** On Windows, `%LOCALAPPDATA%\harmony-mcp\oauth_state.dat` is encrypted with Windows DPAPI (`CryptProtectData`), bound to the current Windows user account.
+5. **Loopback-only admin dashboard.** `/ui`, `/api/qr.svg`, `/api/status`, `/api/pause`, `/api/cancel`, and `/api/revoke` reject any remote or proxied request (`X-Forwarded-*`, `CF-Connecting-IP`, or non-loopback peer/Host) with `403`.
+6. **Bidirectional kill-switch, Win32 Job Objects & audit log.** Pausing from the Windows tray, `/ui`, or `POST /api/v1/control` takes effect immediately and streams `pause_changed` over `GET /api/v1/events`. `cancel_all` aborts all active tool contexts and kills entire `shell_exec` process trees via Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows or process groups on Unix. Every native and Hub tool call is logged to `audit.jsonl`.
 
-## What this does not protect against
+## Hardening Checklist
 
-- **Prompt injection.** If you ask an AI model to read an untrusted webpage, email, or document that contains hidden instructions, the model itself could decide to call `shell_exec` or `fs_write` using your legitimate OAuth token. Keep Gemini's per-tool confirmation prompts enabled for destructive tools unless you understand that trade-off, or switch to `--profile balanced` or `--profile readonly`.
-- **Compromise of your cloud AI account.** Anyone with access to your signed-in Gemini account can invoke your connected app while the daemon is running. Stop `gemini-pc-mcp` when you are not using it, or toggle **Pause Remote Access** in the local dashboard.
-- **Physical or local malware on your PC.** Anything running as your Windows user already has the same permissions as `gemini-pc-mcp`.
-
-## Hardening checklist
-
-- Prefer a random pairing PIN (default) over a weak static passphrase. If you set `auth.passphrase`, make it long and unique.
-- Use `denied_paths` in `config.yaml` to block sensitive directories (for example `%USERPROFILE%\.ssh`, password manager vaults, or browser profile directories).
-- Use `disabled_tools` if you want vision and file access without `shell_exec` or `process_kill`.
-- Run `gemini-pc-mcp revoke` immediately if you suspect a token or connected account was exposed.
+- Prefer `--lan` or `--tunnel tailscale-serve` over public internet tunnels whenever possible.
+- Use `--profile balanced` or `--profile readonly` and `denied_paths` / `disabled_tools` when interacting with untrusted content.
+- Configure `tool_filter` (`allow` or `block`) on embedded `stdio` MCP Hub servers to restrict exposed downstream tools.
+- Run `harmony-mcp revoke` immediately if a device or token is ever lost or compromised.

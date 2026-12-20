@@ -35,7 +35,7 @@ func (b *otherBackend) SystemInfo(_ context.Context) (*SystemInfo, error) {
 			}
 		}
 	}
-	return &SystemInfo{
+	info := &SystemInfo{
 		Hostname:   hostname,
 		Username:   username,
 		OS:         runtime.GOOS,
@@ -44,13 +44,15 @@ func (b *otherBackend) SystemInfo(_ context.Context) (*SystemInfo, error) {
 		LocalIPs:   ips,
 		WorkingDir: wd,
 		Timestamp:  time.Now().UTC(),
-	}, nil
+	}
+	fillUnixSystemInfo(info)
+	return info, nil
 }
 
 func (b *otherBackend) ClipboardGet(_ context.Context) (string, error) { return "", ErrUnsupported }
 func (b *otherBackend) ClipboardSet(_ context.Context, _ string) error { return ErrUnsupported }
-func (b *otherBackend) ListProcesses(_ context.Context, _ string) ([]ProcessInfo, error) {
-	return nil, ErrUnsupported
+func (b *otherBackend) ListProcesses(_ context.Context, filter string) ([]ProcessInfo, error) {
+	return listProcessesUnix(filter)
 }
 func (b *otherBackend) KillProcess(_ context.Context, pid uint32, _ bool) error {
 	p, err := os.FindProcess(int(pid))

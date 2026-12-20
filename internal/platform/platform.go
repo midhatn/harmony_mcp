@@ -53,30 +53,49 @@ type DisplayInfo struct {
 	ScaleFactor float64 `json:"scale_factor"`
 }
 
+// SoMElement binds a 1-based Set-of-Mark badge ID to its physical UIElement metadata.
+type SoMElement struct {
+	ID      int       `json:"id"`
+	Element UIElement `json:"element"`
+}
+
 // ScreenCaptureOptions configures a screenshot capture.
 type ScreenCaptureOptions struct {
-	DisplayIndex int    // -1 = full virtual desktop (default 0 = primary monitor)
-	WindowHandle uint64 // non-zero captures a specific window
-	RegionX      int
-	RegionY      int
-	RegionW      int
-	RegionH      int
-	MaxWidth     int // resize width cap (default 1280)
-	Quality      int // JPEG quality 1-100 (default 75)
+	DisplayIndex    int         // -1 = full virtual desktop (default 0 = primary monitor, -2 = foreground window monitor)
+	WindowHandle    uint64      // non-zero captures a specific window
+	RegionX         int
+	RegionY         int
+	RegionW         int
+	RegionH         int
+	MaxWidth        int         // resize width cap (default 1280)
+	TargetTokens    int         // optional 32x32 visual-token budget (e.g. 64, 112, 128)
+	Align32         bool        // snap output dimensions to multiples of 32px
+	Quality         int         // JPEG quality 1-95 (default 75)
+	SoMElements     []UIElement // optional UI elements to draw as post-downscale [1]..[N] badges
+	SoMMaxElements  int         // max SoM badges drawn (default 60)
+	SkipIfUnchanged bool        // if true and dHash matches PrevFrameHash within DiffThreshold, omit JPEG bytes
+	PrevFrameHash   string      // 16-hex-char 64-bit dHash from prior capture of same target
+	DiffThreshold   int         // max Hamming distance treated as unchanged (default 0)
 }
 
 // ScreenCaptureResult contains the encoded JPEG image plus exact physical coordinate mapping metadata.
 type ScreenCaptureResult struct {
-	JPEG         []byte  `json:"-"`
-	MIMEType     string  `json:"mime_type"`
-	ImageWidth   int     `json:"image_width"`
-	ImageHeight  int     `json:"image_height"`
-	OriginX      int     `json:"origin_x"`
-	OriginY      int     `json:"origin_y"`
-	SourceWidth  int     `json:"source_width"`
-	SourceHeight int     `json:"source_height"`
-	ScaleX       float64 `json:"scale_x"`
-	ScaleY       float64 `json:"scale_y"`
+	JPEG            []byte       `json:"-"`
+	MIMEType        string       `json:"mime_type,omitempty"`
+	ImageWidth      int          `json:"image_width"`
+	ImageHeight     int          `json:"image_height"`
+	OriginX         int          `json:"origin_x"`
+	OriginY         int          `json:"origin_y"`
+	SourceWidth     int          `json:"source_width"`
+	SourceHeight    int          `json:"source_height"`
+	ScaleX          float64      `json:"scale_x"`
+	ScaleY          float64      `json:"scale_y"`
+	VisualTokens    int          `json:"visual_tokens,omitempty"`
+	FrameHash       string       `json:"frame_hash,omitempty"`
+	Unchanged       bool         `json:"unchanged,omitempty"`
+	HammingDistance int          `json:"hamming_distance,omitempty"`
+	SnapshotID      string       `json:"snapshot_id,omitempty"`
+	SoM             []SoMElement `json:"som,omitempty"`
 }
 
 // MouseActionRequest describes a mouse operation in physical desktop coordinates.
@@ -140,10 +159,12 @@ type UIElement struct {
 
 // UIInspectOptions configures Windows UI Automation tree inspection.
 type UIInspectOptions struct {
-	WindowHandle    uint64
-	MaxElements     int
-	InteractiveOnly bool   // filter to clickable/editable controls natively in UIA
-	Query           string // optional case-insensitive substring match on name or automation_id
+	WindowHandle     uint64
+	MaxElements      int
+	InteractiveOnly  bool     // filter to clickable/editable controls natively in UIA
+	Query            string   // optional case-insensitive substring match on name or automation_id
+	ElementBudget    int      // optional early-stop scan cap in UIA tree (default 2500)
+	ExcludeProcesses []string // optional process names to skip
 }
 
 // Platform defines the OS-abstracted capabilities implemented per operating system.

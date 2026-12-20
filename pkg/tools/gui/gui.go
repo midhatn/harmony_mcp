@@ -2,6 +2,8 @@ package gui
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,21 +14,112 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
-type captureState struct {
-	mu   sync.RWMutex
-	last *platform.ScreenCaptureResult
+type somSnapshot struct {
+	ID           string
+	OriginX      int
+	OriginY      int
+	SourceWidth  int
+	SourceHeight int
+	Elements     map[int]platform.UIElement
 }
 
-func (c *captureState) set(r *platform.ScreenCaptureResult) {
+type targetHashEntry struct {
+	Hash       string
+	SnapshotID string
+}
+
+type captureState struct {
+	mu           sync.RWMutex
+	last         *platform.ScreenCaptureResult
+	lastHashes   map[string]targetHashEntry
+	snapshots    map[string]*somSnapshot
+	snapOrder    []string
+	latestSnapID string
+}
+
+func newCaptureState() *captureState {
+	return &captureState{
+		lastHashes: make(map[string]targetHashEntry),
+		snapshots:  make(map[string]*somSnapshot),
+	}
+}
+
+func (c *captureState) prevHash(targetKey string) (hash, snapID string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if e, ok := c.lastHashes[targetKey]; ok {
+		return e.Hash, e.SnapshotID
+	}
+	return "", ""
+}
+
+func (c *captureState) set(targetKey string, r *platform.ScreenCaptureResult) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cp := *r
 	cp.JPEG = nil
 	c.last = &cp
+
+	snapID := r.SnapshotID
+	if snapID == "" {
+		var b [4]byte
+		_, _ = rand.Read(b[:])
+		snapID = "s_" + hex.EncodeToString(b[:])
+		r.SnapshotID = snapID
+		cp.SnapshotID = snapID
+	}
+
+	if targetKey != "" && r.FrameHash != "" {
+		c.lastHashes[targetKey] = targetHashEntry{Hash: r.FrameHash, SnapshotID: snapID}
+	}
+
+	if len(r.SoM) > 0 {
+		elems := make(map[int]platform.UIElement, len(r.SoM))
+		for _, item := range r.SoM {
+			elems[item.ID] = item.Element
+		}
+		c.snapshots[snapID] = &somSnapshot{
+			ID:           snapID,
+			OriginX:      r.OriginX,
+			OriginY:      r.OriginY,
+			SourceWidth:  r.SourceWidth,
+			SourceHeight: r.SourceHeight,
+			Elements:     elems,
+		}
+		c.snapOrder = append(c.snapOrder, snapID)
+		c.latestSnapID = snapID
+		for len(c.snapOrder) > 8 {
+			evict := c.snapOrder[0]
+			c.snapOrder = c.snapOrder[1:]
+			delete(c.snapshots, evict)
+		}
+	}
+	return snapID
+}
+
+func (c *captureState) resolveSoM(snapshotID string, somID int) (platform.UIElement, *somSnapshot, error) {
+	if somID <= 0 {
+		return platform.UIElement{}, nil, errors.New("som_id must be > 0")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	id := strings.TrimSpace(snapshotID)
+	if id == "" {
+		id = c.latestSnapID
+	}
+	snap, ok := c.snapshots[id]
+	if !ok || snap == nil {
+		return platform.UIElement{}, nil, errors.New("no Set-of-Mark snapshot available; call screen_capture with som=true first")
+	}
+	el, ok := snap.Elements[somID]
+	if !ok {
+		return platform.UIElement{}, nil, fmt.Errorf("som_id %d not found in snapshot %s (valid range 1..%d)", somID, snap.ID, len(snap.Elements))
+	}
+	return el, snap, nil
 }
 
 func (c *captureState) mapScreenshotCoord(x, y int) (int, int, error) {
@@ -42,14 +135,14 @@ func (c *captureState) mapScreenshotCoord(x, y int) (int, int, error) {
 
 // Register adds all screen vision, mouse, keyboard, batch automation, and UI automation tools.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
-	state := &captureState{}
+	state := newCaptureState()
 	registerScreenInfo(srv, deps)
 	registerScreenCapture(srv, deps, state)
 	registerMouseAction(srv, deps, state)
 	registerKeyboardAction(srv, deps)
 	registerGUIBatch(srv, deps, state)
 	registerUIInspect(srv, deps)
-	registerUIClick(srv, deps)
+	registerUIClick(srv, deps, state)
 }
 
 type emptyInput struct{}
@@ -78,21 +171,35 @@ func registerScreenInfo(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type screenCaptureInput struct {
-	DisplayIndex *int   `json:"display_index,omitempty" jsonschema:"Monitor index (0 = primary monitor default; -1 = full virtual desktop across all monitors)"`
-	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Optional specific window handle (from window_list) to capture"`
-	RegionX      int    `json:"region_x,omitempty" jsonschema:"Optional crop region X in physical pixels"`
-	RegionY      int    `json:"region_y,omitempty" jsonschema:"Optional crop region Y in physical pixels"`
-	RegionW      int    `json:"region_w,omitempty" jsonschema:"Optional crop region width in physical pixels"`
-	RegionH      int    `json:"region_h,omitempty" jsonschema:"Optional crop region height in physical pixels"`
-	MaxWidth     int    `json:"max_width,omitempty" jsonschema:"Max image width in pixels (default 1280, max 3840)"`
-	Quality      int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
+	DisplayIndex    *int   `json:"display_index,omitempty" jsonschema:"Monitor index (0 = primary monitor default; -1 = full virtual desktop; -2 = active window monitor)"`
+	WindowHandle    uint64 `json:"window_handle,omitempty" jsonschema:"Optional specific window handle (from window_list) to capture"`
+	RegionX         int    `json:"region_x,omitempty" jsonschema:"Optional crop region X in physical pixels"`
+	RegionY         int    `json:"region_y,omitempty" jsonschema:"Optional crop region Y in physical pixels"`
+	RegionW         int    `json:"region_w,omitempty" jsonschema:"Optional crop region width in physical pixels"`
+	RegionH         int    `json:"region_h,omitempty" jsonschema:"Optional crop region height in physical pixels"`
+	MaxWidth        int    `json:"max_width,omitempty" jsonschema:"Max image width in pixels (default 1280, max 3840; e.g. 448 for mobile VLM)"`
+	TargetTokens    int    `json:"target_tokens,omitempty" jsonschema:"Optional 32x32 visual-token budget (e.g. 64, 112, 128 -> 448x256 = 112 visual tokens)"`
+	Align32         bool   `json:"align_32,omitempty" jsonschema:"Snap output width and height to multiples of 32px"`
+	Quality         int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
+	SoM             bool   `json:"som,omitempty" jsonschema:"Draw post-downscale Set-of-Mark [1]..[N] badges onto the screenshot and cache som_id targets for ui_click/gui_batch"`
+	Annotate        bool   `json:"annotate,omitempty" jsonschema:"Alias for som=true"`
+	SoMMaxElements  int    `json:"som_max_elements,omitempty" jsonschema:"Maximum Set-of-Mark badges to draw when som=true (default 60, max 120)"`
+	SkipIfUnchanged bool   `json:"skip_if_unchanged,omitempty" jsonschema:"Skip returning image bytes if 64-bit dHash matches previous frame within diff_threshold"`
+	DiffThreshold   *int   `json:"diff_threshold,omitempty" jsonschema:"Max 64-bit dHash Hamming distance considered unchanged when skip_if_unchanged=true (default 0)"`
+	ZoomSoMID       int    `json:"zoom_som_id,omitempty" jsonschema:"1:1 native-resolution crop around cached Set-of-Mark element #k for dense or Arabic OCR"`
+	ZoomPad         int    `json:"zoom_pad,omitempty" jsonschema:"Padding pixels around zoom_som_id crop (default 48)"`
+	SnapshotID      string `json:"snapshot_id,omitempty" jsonschema:"Optional Set-of-Mark snapshot ID for zoom_som_id"`
+	Quadrant        string `json:"quadrant,omitempty" jsonschema:"Quick screen quadrant crop: tl, tr, bl, br, or center"`
+	Compact         bool   `json:"compact,omitempty" jsonschema:"Return ultra-compact SoM text legend instead of full JSON metadata"`
 }
 
 func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
-		Name:        "screen_capture",
-		Title:       "Capture Screen Screenshot",
-		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region, returning the image plus exact coordinate-mapping metadata for mouse_action.",
+		Name:  "screen_capture",
+		Title: "Capture Screen Screenshot",
+		Description: "Capture a JPEG screenshot of a monitor, virtual desktop, window, quadrant, or 1:1 ROI crop (zoom_som_id). " +
+			"Supports target_tokens (32px-aligned Q4V1 budget, e.g. 112 -> 448x256), post-downscale Set-of-Mark badges (som=true), " +
+			"and 64-bit dHash frame dedup (skip_if_unchanged=true returning 0 image bytes when unchanged).",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Capture Screen Screenshot",
 			ReadOnlyHint:  true,
@@ -103,22 +210,127 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 		if in.DisplayIndex != nil {
 			displayIdx = *in.DisplayIndex
 		}
+
+		regX, regY, regW, regH := in.RegionX, in.RegionY, in.RegionW, in.RegionH
+		winHandle := in.WindowHandle
+		maxWidth := in.MaxWidth
+		targetTokens := in.TargetTokens
+
+		// 1:1 native-res ROI zoom around a previously cached Set-of-Mark element.
+		if in.ZoomSoMID > 0 {
+			el, snap, err := state.resolveSoM(in.SnapshotID, in.ZoomSoMID)
+			if err != nil {
+				return nil, err
+			}
+			pad := in.ZoomPad
+			if pad <= 0 {
+				pad = 48
+			}
+			rx := el.X - pad
+			ry := el.Y - pad
+			rx2 := el.X + el.Width + pad
+			ry2 := el.Y + el.Height + pad
+			if snap.SourceWidth > 0 && snap.SourceHeight > 0 {
+				if rx < snap.OriginX {
+					rx = snap.OriginX
+				}
+				if ry < snap.OriginY {
+					ry = snap.OriginY
+				}
+				if rx2 > snap.OriginX+snap.SourceWidth {
+					rx2 = snap.OriginX + snap.SourceWidth
+				}
+				if ry2 > snap.OriginY+snap.SourceHeight {
+					ry2 = snap.OriginY + snap.SourceHeight
+				}
+			}
+			regX, regY = rx, ry
+			regW, regH = max(32, rx2-rx), max(32, ry2-ry)
+			winHandle = 0
+			// Preserve native 1:1 pixel fidelity unless caller explicitly requested a tighter cap.
+			if maxWidth <= 0 && targetTokens <= 0 {
+				maxWidth = regW
+			}
+		} else if q := strings.ToLower(strings.TrimSpace(in.Quadrant)); q != "" && regW == 0 && regH == 0 {
+			if displays, err := deps.Platform.ListDisplays(ctx); err == nil && len(displays) > 0 {
+				d := displays[0]
+				if displayIdx >= 0 && displayIdx < len(displays) {
+					d = displays[displayIdx]
+				}
+				regX, regY, regW, regH = computeQuadrantRect(d.X, d.Y, d.Width, d.Height, q)
+			}
+		}
+
+		wantSoM := in.SoM || in.Annotate
+		var somElems []platform.UIElement
+		if wantSoM {
+			maxElems := in.SoMMaxElements
+			if maxElems <= 0 {
+				maxElems = 60
+			}
+			if elems, _, err := deps.Platform.InspectUI(ctx, platform.UIInspectOptions{
+				WindowHandle:    winHandle,
+				MaxElements:     maxElems,
+				InteractiveOnly: true,
+			}); err == nil {
+				somElems = elems
+			}
+		}
+
+		targetKey := fmt.Sprintf("d=%d;w=%d;r=%d,%d,%d,%d;z=%d;q=%s",
+			displayIdx, winHandle, regX, regY, regW, regH, in.ZoomSoMID, strings.ToLower(strings.TrimSpace(in.Quadrant)))
+		prevHash, prevSnapID := state.prevHash(targetKey)
+		diffThresh := 0
+		if in.DiffThreshold != nil {
+			diffThresh = *in.DiffThreshold
+		}
+
 		res, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
-			DisplayIndex: displayIdx,
-			WindowHandle: in.WindowHandle,
-			RegionX:      in.RegionX,
-			RegionY:      in.RegionY,
-			RegionW:      in.RegionW,
-			RegionH:      in.RegionH,
-			MaxWidth:     in.MaxWidth,
-			Quality:      in.Quality,
+			DisplayIndex:    displayIdx,
+			WindowHandle:    winHandle,
+			RegionX:         regX,
+			RegionY:         regY,
+			RegionW:         regW,
+			RegionH:         regH,
+			MaxWidth:        maxWidth,
+			TargetTokens:    targetTokens,
+			Align32:         in.Align32 || targetTokens > 0,
+			Quality:         in.Quality,
+			SoMElements:     somElems,
+			SoMMaxElements:  in.SoMMaxElements,
+			SkipIfUnchanged: in.SkipIfUnchanged,
+			PrevFrameHash:   prevHash,
+			DiffThreshold:   diffThresh,
 		})
 		if err != nil {
 			return nil, err
 		}
-		state.set(res)
 
-		metaBytes, _ := json.Marshal(res)
+		if res.Unchanged {
+			res.SnapshotID = prevSnapID
+			metaBytes, _ := json.Marshal(map[string]any{
+				"unchanged":        true,
+				"frame_hash":       res.FrameHash,
+				"hamming_distance": res.HammingDistance,
+				"snapshot_id":      prevSnapID,
+			})
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: string(metaBytes)},
+				},
+			}, nil
+		}
+
+		state.set(targetKey, res)
+
+		var textPayload string
+		if in.Compact && len(res.SoM) > 0 {
+			textPayload = formatCompactCaptureLegend(res)
+		} else {
+			metaBytes, _ := json.Marshal(res)
+			textPayload = string(metaBytes)
+		}
+
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.ImageContent{
@@ -126,11 +338,50 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 					MIMEType: res.MIMEType,
 				},
 				&mcp.TextContent{
-					Text: string(metaBytes),
+					Text: textPayload,
 				},
 			},
 		}, nil
 	})
+}
+
+func computeQuadrantRect(dx, dy, dw, dh int, q string) (int, int, int, int) {
+	hw := dw / 2
+	hh := dh / 2
+	switch q {
+	case "tl", "top_left":
+		return dx, dy, hw, hh
+	case "tr", "top_right":
+		return dx + hw, dy, dw - hw, hh
+	case "bl", "bottom_left":
+		return dx, dy + hh, hw, dh - hh
+	case "br", "bottom_right":
+		return dx + hw, dy + hh, dw - hw, dh - hh
+	case "center":
+		return dx + dw/4, dy + dh/4, hw, hh
+	default:
+		return dx, dy, dw, dh
+	}
+}
+
+func formatCompactCaptureLegend(res *platform.ScreenCaptureResult) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "snap=%s %dx%d (%d vtok) hash=%s scale=%.4fx%.4f\n",
+		res.SnapshotID, res.ImageWidth, res.ImageHeight, res.VisualTokens, res.FrameHash, res.ScaleX, res.ScaleY)
+	for i, item := range res.SoM {
+		if i > 0 {
+			sb.WriteString(" | ")
+		}
+		label := strings.TrimSpace(item.Element.Name)
+		if label == "" {
+			label = strings.TrimSpace(item.Element.AutomationID)
+		}
+		if len(label) > 36 {
+			label = label[:33] + "..."
+		}
+		fmt.Fprintf(&sb, "[%d] %s %q", item.ID, item.Element.ControlType, label)
+	}
+	return sb.String()
 }
 
 type mouseActionInput struct {
@@ -238,7 +489,7 @@ func registerKeyboardAction(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type batchStep struct {
-	Type         string   `json:"type" jsonschema:"Step type: move, click, double_click, right_click, drag, scroll, ui_click, ui_wait, type_text, key_press, key_combo, or sleep"`
+	Type         string   `json:"type" jsonschema:"Step type: move, click, double_click, right_click, drag, scroll, ui_click, som_click, ui_wait, type_text, key_press, key_combo, or sleep"`
 	X            int      `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
 	Y            int      `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
 	EndX         int      `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
@@ -246,6 +497,9 @@ type batchStep struct {
 	Delta        int      `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll)"`
 	CoordSpace   string   `json:"coord_space,omitempty" jsonschema:"physical (default) or screenshot"`
 	Name         string   `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click and ui_wait)"`
+	SoMID        int      `json:"som_id,omitempty" jsonschema:"Set-of-Mark badge ID from last screen_capture(som=true) (for som_click or ui_click)"`
+	SnapshotID   string   `json:"snapshot_id,omitempty" jsonschema:"Optional Set-of-Mark snapshot ID for som_click"`
+	Action       string   `json:"action,omitempty" jsonschema:"Click type for som_click/ui_click: click (default), double_click, or right_click"`
 	ControlType  string   `json:"control_type,omitempty" jsonschema:"Optional UIA control type filter for ui_click/ui_wait (e.g. Button, Edit, MenuItem, TabItem)"`
 	WindowHandle uint64   `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_wait"`
 	Text         string   `json:"text,omitempty" jsonschema:"Text to type (for type_text)"`
@@ -261,13 +515,15 @@ type guiBatchInput struct {
 	WindowHandle uint64      `json:"window_handle,omitempty" jsonschema:"Optional window handle to capture when capture_after=true"`
 	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors; omit to capture the active window's monitor)"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
+	TargetTokens int         `json:"target_tokens,omitempty" jsonschema:"Optional 32x32 visual-token budget when capture_after=true (e.g. 112)"`
+	SoM          bool        `json:"som,omitempty" jsonschema:"Draw post-downscale Set-of-Mark badges on capture_after screenshot"`
 }
 
 func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "gui_batch",
 		Title:       "Execute Multi-Step GUI Batch",
-		Description: "Execute a sequence of mouse clicks, ui_click (live semantic lookup by element name), typing, key combos, and short sleeps in one fast tool call, optionally returning a screenshot (capture_after=true). Only batch fixed-coordinate clicks when layout won't shift; use ui_click or end the batch with capture_after=true whenever an action opens a new dialog, menu, or page.",
+		Description: "Execute a sequence of mouse clicks, som_click (Set-of-Mark ID click), ui_click (live semantic lookup), typing, key combos, and short sleeps in one fast tool call, emitting live progress notifications and optionally returning a screenshot (capture_after=true).",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Execute Multi-Step GUI Batch",
 			ReadOnlyHint:    false,
@@ -289,6 +545,9 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 			stepDelay = 2000
 		}
 
+		clientName := tools.ClientNameFromContext(ctx)
+		totalSteps := float64(len(in.Actions))
+
 		for idx, step := range in.Actions {
 			select {
 			case <-ctx.Done():
@@ -297,6 +556,9 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 			}
 
 			kind := strings.ToLower(strings.TrimSpace(step.Type))
+			stepLabel := fmt.Sprintf("Step %d/%d (%s)", idx+1, len(in.Actions), kind)
+			tools.ReportProgress(ctx, float64(idx+1), totalSteps, stepLabel)
+
 			switch kind {
 			case "sleep", "wait":
 				ms := step.Ms
@@ -313,7 +575,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "move", "click", "double_click", "right_click", "middle_click", "drag", "scroll":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (%s)", idx+1, len(in.Actions), kind))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · %s", clientName, stepLabel))
 				}
 				px, py := step.X, step.Y
 				endX, endY := step.EndX, step.EndY
@@ -340,24 +602,59 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}); err != nil {
 					return nil, fmt.Errorf("step %d (%s): %w", idx+1, kind, err)
 				}
-			case "ui_click":
+			case "som_click":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (click %s)", idx+1, len(in.Actions), step.Name))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click #%d)", clientName, idx+1, len(in.Actions), step.SoMID))
 				}
-				el, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
+				el, _, err := state.resolveSoM(step.SnapshotID, step.SoMID)
 				if err != nil {
-					return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
+					return nil, fmt.Errorf("step %d (som_click #%d): %w", idx+1, step.SoMID, err)
+				}
+				clickAct, err := normalizeClickAction(step.Action)
+				if err != nil {
+					return nil, fmt.Errorf("step %d: %w", idx+1, err)
 				}
 				if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
-					Action: "click",
+					Action: clickAct,
 					X:      el.CenterX,
 					Y:      el.CenterY,
 				}); err != nil {
-					return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
+					return nil, fmt.Errorf("step %d (som_click #%d): %w", idx+1, step.SoMID, err)
+				}
+			case "ui_click":
+				var el platform.UIElement
+				var err error
+				if step.SoMID > 0 {
+					if deps.OnActivity != nil {
+						deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click #%d)", clientName, idx+1, len(in.Actions), step.SoMID))
+					}
+					el, _, err = state.resolveSoM(step.SnapshotID, step.SoMID)
+					if err != nil {
+						return nil, fmt.Errorf("step %d (ui_click som_id=%d): %w", idx+1, step.SoMID, err)
+					}
+				} else {
+					if deps.OnActivity != nil {
+						deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click %s)", clientName, idx+1, len(in.Actions), step.Name))
+					}
+					el, err = findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
+					if err != nil {
+						return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
+					}
+				}
+				clickAct, err := normalizeClickAction(step.Action)
+				if err != nil {
+					return nil, fmt.Errorf("step %d: %w", idx+1, err)
+				}
+				if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
+					Action: clickAct,
+					X:      el.CenterX,
+					Y:      el.CenterY,
+				}); err != nil {
+					return nil, fmt.Errorf("step %d (ui_click): %w", idx+1, err)
 				}
 			case "ui_wait":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (waiting %s)", idx+1, len(in.Actions), step.Name))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (waiting %s)", clientName, idx+1, len(in.Actions), step.Name))
 				}
 				timeoutMs := step.Ms
 				if timeoutMs <= 0 {
@@ -384,7 +681,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "type_text", "key_press", "key_combo", "key_down", "key_up":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (%s)", idx+1, len(in.Actions), kind))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · %s", clientName, stepLabel))
 				}
 				if err := deps.Platform.KeyboardAction(ctx, platform.KeyboardActionRequest{
 					Action: kind,
@@ -399,7 +696,11 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 			}
 
 			if idx < len(in.Actions)-1 && kind != "sleep" && kind != "wait" {
-				time.Sleep(time.Duration(stepDelay) * time.Millisecond)
+				select {
+				case <-time.After(time.Duration(stepDelay) * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 		}
 
@@ -410,19 +711,36 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 		var content []mcp.Content
 
 		if in.CaptureAfter {
-			time.Sleep(120 * time.Millisecond)
+			select {
+			case <-time.After(120 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			displayIdx := -2 // Active foreground window's monitor by default.
 			if in.DisplayIndex != nil {
 				displayIdx = *in.DisplayIndex
+			}
+			var somElems []platform.UIElement
+			if in.SoM {
+				if elems, _, err := deps.Platform.InspectUI(ctx, platform.UIInspectOptions{
+					WindowHandle:    in.WindowHandle,
+					MaxElements:     60,
+					InteractiveOnly: true,
+				}); err == nil {
+					somElems = elems
+				}
 			}
 			res, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
 				DisplayIndex: displayIdx,
 				WindowHandle: in.WindowHandle,
 				MaxWidth:     in.MaxWidth,
+				TargetTokens: in.TargetTokens,
+				Align32:      in.TargetTokens > 0,
 				Quality:      75,
+				SoMElements:  somElems,
 			})
 			if err == nil {
-				state.set(res)
+				state.set(fmt.Sprintf("d=%d;w=%d", displayIdx, in.WindowHandle), res)
 				content = append(content, &mcp.ImageContent{
 					Data:     res.JPEG,
 					MIMEType: res.MIMEType,
@@ -438,10 +756,13 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 }
 
 type uiInspectInput struct {
-	WindowHandle    uint64 `json:"window_handle,omitempty" jsonschema:"Optional window handle to inspect (default: currently active foreground window)"`
-	InteractiveOnly *bool  `json:"interactive_only,omitempty" jsonschema:"Filter to interactive clickable/editable controls natively in UIA (default true; prevents layout containers from crowding out buttons on Chrome/Electron apps)"`
-	Query           string `json:"query,omitempty" jsonschema:"Optional case-insensitive substring filter on element name or automation_id"`
-	MaxElements     int    `json:"max_elements,omitempty" jsonschema:"Maximum elements to return (default 150, max 400)"`
+	WindowHandle     uint64   `json:"window_handle,omitempty" jsonschema:"Optional window handle to inspect (default: currently active foreground window)"`
+	InteractiveOnly  *bool    `json:"interactive_only,omitempty" jsonschema:"Filter to interactive clickable/editable controls natively in UIA (default true)"`
+	Query            string   `json:"query,omitempty" jsonschema:"Optional case-insensitive substring filter on element name or automation_id"`
+	MaxElements      int      `json:"max_elements,omitempty" jsonschema:"Maximum elements to return (default 150, max 400)"`
+	ElementBudget    int      `json:"element_budget,omitempty" jsonschema:"Early-stop UIA tree scan budget to avoid stalling on large Electron/browser DOMs (default 2500)"`
+	ExcludeProcesses []string `json:"exclude_processes,omitempty" jsonschema:"Optional process names to exclude"`
+	Format           string   `json:"format,omitempty" jsonschema:"Output format: json (default) or compact (4x fewer tokens, single text block without duplicated structured JSON)"`
 }
 
 type uiInspectOutput struct {
@@ -451,39 +772,84 @@ type uiInspectOutput struct {
 }
 
 func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
-	tools.Register(srv, deps, &mcp.Tool{
+	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "ui_inspect",
 		Title:       "Inspect UI Accessibility Tree",
-		Description: "Fast Windows UI Automation inspection of the active or target window, returning interactive UI controls (buttons, inputs, menus, tabs, links) with their names, roles, and exact physical center_x/center_y coordinates. Use query to filter for specific labels.",
+		Description: "Fast UI Automation inspection of the active or target window, returning interactive controls with names, roles, and physical coordinates. Pass format=compact for ~4x fewer tokens (recommended for mobile VLMs).",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Inspect UI Accessibility Tree",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
-	}, func(ctx context.Context, in uiInspectInput) (uiInspectOutput, error) {
+	}, func(ctx context.Context, in uiInspectInput) (*mcp.CallToolResult, error) {
 		interOnly := true
 		if in.InteractiveOnly != nil {
 			interOnly = *in.InteractiveOnly
 		}
+		maxElems := in.MaxElements
+		if maxElems <= 0 && strings.EqualFold(strings.TrimSpace(in.Format), "compact") {
+			maxElems = 60
+		}
 		elems, title, err := deps.Platform.InspectUI(ctx, platform.UIInspectOptions{
-			WindowHandle:    in.WindowHandle,
-			MaxElements:     in.MaxElements,
-			InteractiveOnly: interOnly,
-			Query:           in.Query,
+			WindowHandle:     in.WindowHandle,
+			MaxElements:      maxElems,
+			InteractiveOnly:  interOnly,
+			Query:            in.Query,
+			ElementBudget:    in.ElementBudget,
+			ExcludeProcesses: in.ExcludeProcesses,
 		})
 		if err != nil {
-			return uiInspectOutput{}, err
+			return nil, err
 		}
-		return uiInspectOutput{
+
+		// Compact format omits StructuredContent completely to avoid duplicating JSON in model context.
+		if strings.EqualFold(strings.TrimSpace(in.Format), "compact") {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: formatCompactUIElements(title, elems)},
+				},
+			}, nil
+		}
+
+		out := uiInspectOutput{
 			WindowTitle: title,
 			Count:       len(elems),
 			Elements:    elems,
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: string(b)}},
+			StructuredContent: json.RawMessage(b),
 		}, nil
 	})
 }
 
+func formatCompactUIElements(title string, elems []platform.UIElement) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "window=%q count=%d\n", title, len(elems))
+	for i, el := range elems {
+		name := strings.TrimSpace(el.Name)
+		if len(name) > 64 {
+			name = name[:61] + "..."
+		}
+		if el.AutomationID != "" && !strings.EqualFold(el.AutomationID, name) {
+			fmt.Fprintf(&sb, "#%d %s %q (id=%s) [%d,%d %dx%d]\n",
+				i+1, el.ControlType, name, el.AutomationID, el.CenterX, el.CenterY, el.Width, el.Height)
+		} else {
+			fmt.Fprintf(&sb, "#%d %s %q [%d,%d %dx%d]\n",
+				i+1, el.ControlType, name, el.CenterX, el.CenterY, el.Width, el.Height)
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
 type uiClickInput struct {
-	Name         string `json:"name" jsonschema:"Visible label, name, or automation_id of the UI element to click (case-insensitive)"`
+	Name         string `json:"name,omitempty" jsonschema:"Visible label, name, or automation_id of the UI element to click (case-insensitive; optional if som_id is provided)"`
+	SoMID        int    `json:"som_id,omitempty" jsonschema:"Set-of-Mark badge ID from screen_capture(som=true) to click directly without coordinate math"`
+	SnapshotID   string `json:"snapshot_id,omitempty" jsonschema:"Optional Set-of-Mark snapshot ID for som_id"`
 	ControlType  string `json:"control_type,omitempty" jsonschema:"Optional control type filter (e.g. Button, Edit, MenuItem, TabItem, Hyperlink)"`
 	Action       string `json:"action,omitempty" jsonschema:"Click type: click (default), double_click, or right_click"`
 	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Optional target window handle (default: active foreground window)"`
@@ -491,38 +857,44 @@ type uiClickInput struct {
 
 type uiClickOutput struct {
 	Element platform.UIElement `json:"element"`
+	SoMID   int                `json:"som_id,omitempty"`
 	Action  string             `json:"action"`
 	Status  string             `json:"status"`
 }
 
-func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
+func registerUIClick(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "ui_click",
-		Title:       "Click UI Element by Name",
-		Description: "Find a UI element live by its name or automation_id via Windows UI Automation, smoothly move the mouse to its current center, and click it. Resilient to layout shifts and unexpected popups.",
+		Title:       "Click UI Element by Name or SoM ID",
+		Description: "Click a UI element either by Set-of-Mark som_id (from screen_capture with som=true) or by live UI Automation lookup via name/automation_id.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Click UI Element by Name",
+			Title:           "Click UI Element by Name or SoM ID",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in uiClickInput) (uiClickOutput, error) {
-		if strings.TrimSpace(in.Name) == "" {
-			return uiClickOutput{}, errors.New("name is required")
-		}
-		el, err := findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
+		act, err := normalizeClickAction(in.Action)
 		if err != nil {
 			return uiClickOutput{}, err
 		}
-		act := strings.ToLower(strings.TrimSpace(in.Action))
-		if act == "" {
-			act = "click"
+
+		var el platform.UIElement
+		if in.SoMID > 0 {
+			el, _, err = state.resolveSoM(in.SnapshotID, in.SoMID)
+			if err != nil {
+				return uiClickOutput{}, err
+			}
+		} else {
+			if strings.TrimSpace(in.Name) == "" {
+				return uiClickOutput{}, errors.New("either som_id or name is required")
+			}
+			el, err = findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
+			if err != nil {
+				return uiClickOutput{}, err
+			}
 		}
-		switch act {
-		case "click", "double_click", "right_click":
-		default:
-			return uiClickOutput{}, fmt.Errorf("unsupported ui_click action %q (use click, double_click, or right_click)", in.Action)
-		}
+
 		if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
 			Action: act,
 			X:      el.CenterX,
@@ -530,8 +902,21 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 		}); err != nil {
 			return uiClickOutput{}, err
 		}
-		return uiClickOutput{Element: el, Action: act, Status: "ok"}, nil
+		return uiClickOutput{Element: el, SoMID: in.SoMID, Action: act, Status: "ok"}, nil
 	})
+}
+
+func normalizeClickAction(raw string) (string, error) {
+	act := strings.ToLower(strings.TrimSpace(raw))
+	if act == "" {
+		return "click", nil
+	}
+	switch act {
+	case "click", "double_click", "right_click":
+		return act, nil
+	default:
+		return "", fmt.Errorf("unsupported ui_click action %q (use click, double_click, or right_click)", raw)
+	}
 }
 
 func findUIElement(ctx context.Context, plat platform.Platform, hwnd uint64, name, controlType string) (platform.UIElement, error) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -13,20 +14,22 @@ import (
 )
 
 const (
-	AppName = "gemini-pc-mcp"
+	AppName = "harmony-mcp"
 
 	ProfileFull     = "full"
 	ProfileBalanced = "balanced"
 	ProfileReadOnly = "readonly"
 )
 
-// Config holds all runtime configuration for gemini-pc-mcp.
+// Config holds all runtime configuration for harmony-mcp.
 type Config struct {
-	Server ServerConfig `yaml:"server"`
-	Tunnel TunnelConfig `yaml:"tunnel"`
-	Auth   AuthConfig   `yaml:"auth"`
-	Policy PolicyConfig `yaml:"policy"`
-	UI     UIConfig     `yaml:"ui"`
+	Server     ServerConfig               `yaml:"server"`
+	Tunnel     TunnelConfig               `yaml:"tunnel"`
+	Auth       AuthConfig                 `yaml:"auth"`
+	Policy     PolicyConfig               `yaml:"policy"`
+	UI         UIConfig                   `yaml:"ui"`
+	Hub        HubConfig                  `yaml:"hub"`
+	HubServers map[string]HubServerConfig `yaml:"hub_servers,omitempty"`
 }
 
 // UIConfig configures the visual screen-edge overlay, system tray, and smooth mouse animation.
@@ -65,16 +68,20 @@ func (u UIConfig) SmoothMouseActive() bool {
 	return *u.SmoothMouse
 }
 
-// ServerConfig configures the local HTTP listener and external base URL.
+// ServerConfig configures the local HTTP listener, LAN TLS/mDNS mode, and external base URL.
 type ServerConfig struct {
 	Host      string `yaml:"host"`
 	Port      int    `yaml:"port"`
 	PublicURL string `yaml:"public_url"`
+	LAN       bool   `yaml:"lan"`
+	Handle    string `yaml:"handle"`
+	Headless  bool   `yaml:"headless"`
+	Stateful  bool   `yaml:"stateful"`
 }
 
 // TunnelConfig configures optional automatic HTTPS tunnel launching.
 type TunnelConfig struct {
-	Provider    string `yaml:"provider"`     // "none", "ngrok", "cloudflared", "tailscale"
+	Provider    string `yaml:"provider"`     // "none", "ngrok", "cloudflared", "tailscale", "tailscale-serve"
 	NgrokDomain string `yaml:"ngrok_domain"` // optional custom/static ngrok domain
 }
 
@@ -100,7 +107,42 @@ type PolicyConfig struct {
 	AuditLogPath           string   `yaml:"audit_log_path"`
 }
 
-// DataDir returns the default application data directory (e.g. %LOCALAPPDATA%\gemini-pc-mcp).
+// HubToolFilter controls allow/block filtering of tools exposed by a proxied stdio MCP server.
+type HubToolFilter struct {
+	Mode string   `yaml:"mode" json:"mode,omitempty"` // "", "allow", "block"
+	List []string `yaml:"list" json:"list,omitempty"`
+}
+
+// HubServerConfig configures one downstream local stdio MCP server managed by the embedded Hub.
+type HubServerConfig struct {
+	Transport   string            `yaml:"transport" json:"transport,omitempty"` // default "stdio"
+	Command     string            `yaml:"command" json:"command"`
+	Args        []string          `yaml:"args" json:"args,omitempty"`
+	Env         map[string]string `yaml:"env" json:"env,omitempty"`
+	Cwd         string            `yaml:"cwd" json:"cwd,omitempty"`
+	Description string            `yaml:"description" json:"description,omitempty"`
+	LazyStart   *bool             `yaml:"lazy_start" json:"lazy_start,omitempty"` // default true
+	TimeoutSec  int               `yaml:"timeout_sec" json:"timeout_sec,omitempty"`
+	ToolFilter  HubToolFilter     `yaml:"tool_filter" json:"tool_filter,omitempty"`
+}
+
+// Lazy reports whether the downstream stdio server should be spawned lazily on first use (default true).
+func (h HubServerConfig) Lazy() bool {
+	if h.LazyStart == nil {
+		return true
+	}
+	return *h.LazyStart
+}
+
+// HubConfig configures the embedded universal stdio MCP Hub.
+type HubConfig struct {
+	Enabled         bool                       `yaml:"enabled"`
+	ConfigFiles     []string                   `yaml:"config_files"`
+	IdleShutdownSec int                        `yaml:"idle_shutdown_sec"`
+	Servers         map[string]HubServerConfig `yaml:"servers"`
+}
+
+// DataDir returns the default application data directory (e.g. %LOCALAPPDATA%\harmony-mcp).
 func DataDir() (string, error) {
 	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
 		return filepath.Join(localAppData, AppName), nil
@@ -121,13 +163,29 @@ func DefaultConfigPath() (string, error) {
 	return filepath.Join(dir, "config.yaml"), nil
 }
 
+// DefaultHandle returns the default Harmony handle for the current OS / mode.
+func DefaultHandle(headless bool) string {
+	if headless {
+		return "server"
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return "pc"
+	case "darwin":
+		return "mac"
+	default:
+		return "server"
+	}
+}
+
 // DefaultConfig returns sensible production defaults with full control enabled.
 func DefaultConfig() *Config {
 	t := true
 	return &Config{
 		Server: ServerConfig{
-			Host: "127.0.0.1",
-			Port: 8765,
+			Host:   "127.0.0.1",
+			Port:   8765,
+			Handle: DefaultHandle(false),
 		},
 		Tunnel: TunnelConfig{
 			Provider: "none",
@@ -150,6 +208,10 @@ func DefaultConfig() *Config {
 			BorderColor:     "#1D6BF3",
 			BorderThickness: 10,
 			IdleHideSec:     7,
+		},
+		Hub: HubConfig{
+			IdleShutdownSec: 300,
+			Servers:         map[string]HubServerConfig{},
 		},
 	}
 }
@@ -203,25 +265,43 @@ func Save(path string, cfg *Config) error {
 	return nil
 }
 
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (c *Config) applyEnvOverrides() {
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_HOST")); v != "" {
+	if v := firstEnv("HARMONY_MCP_HOST", "GEMINI_PC_MCP_HOST"); v != "" {
 		c.Server.Host = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PORT")); v != "" {
+	if v := firstEnv("HARMONY_MCP_PORT", "GEMINI_PC_MCP_PORT"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil {
 			c.Server.Port = p
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PUBLIC_URL")); v != "" {
+	if v := firstEnv("HARMONY_MCP_PUBLIC_URL", "GEMINI_PC_MCP_PUBLIC_URL"); v != "" {
 		c.Server.PublicURL = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_TUNNEL")); v != "" {
+	if v := firstEnv("HARMONY_MCP_HANDLE"); v != "" {
+		c.Server.Handle = v
+	}
+	if v := firstEnv("HARMONY_MCP_LAN"); v == "1" || strings.EqualFold(v, "true") {
+		c.Server.LAN = true
+	}
+	if v := firstEnv("HARMONY_MCP_HEADLESS"); v == "1" || strings.EqualFold(v, "true") {
+		c.Server.Headless = true
+	}
+	if v := firstEnv("HARMONY_MCP_TUNNEL", "GEMINI_PC_MCP_TUNNEL"); v != "" {
 		c.Tunnel.Provider = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PASSPHRASE")); v != "" {
+	if v := firstEnv("HARMONY_MCP_PASSPHRASE", "GEMINI_PC_MCP_PASSPHRASE"); v != "" {
 		c.Auth.Passphrase = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PROFILE")); v != "" {
+	if v := firstEnv("HARMONY_MCP_PROFILE", "GEMINI_PC_MCP_PROFILE"); v != "" {
 		c.Policy.Profile = v
 	}
 }
@@ -234,6 +314,10 @@ func (c *Config) applyDefaults() {
 		c.Server.Port = 8765
 	}
 	c.Server.PublicURL = strings.TrimRight(strings.TrimSpace(c.Server.PublicURL), "/")
+	c.Server.Handle = strings.TrimPrefix(strings.TrimSpace(c.Server.Handle), "@")
+	if c.Server.Handle == "" {
+		c.Server.Handle = DefaultHandle(c.Server.Headless)
+	}
 	if c.Tunnel.Provider == "" {
 		c.Tunnel.Provider = "none"
 	}
@@ -264,13 +348,27 @@ func (c *Config) applyDefaults() {
 	}
 	c.UI.OverlayMode = strings.ToLower(strings.TrimSpace(c.UI.OverlayMode))
 	if c.UI.BorderColor == "" {
-		c.UI.BorderColor = "#4285F4"
+		c.UI.BorderColor = "#1D6BF3"
 	}
 	if c.UI.BorderThickness <= 0 {
 		c.UI.BorderThickness = 10
 	}
 	if c.UI.IdleHideSec <= 0 {
 		c.UI.IdleHideSec = 7
+	}
+	if c.Hub.Servers == nil {
+		c.Hub.Servers = map[string]HubServerConfig{}
+	}
+	for name, srv := range c.HubServers {
+		if _, exists := c.Hub.Servers[name]; !exists {
+			c.Hub.Servers[name] = srv
+		}
+	}
+	if c.Hub.IdleShutdownSec == 0 {
+		c.Hub.IdleShutdownSec = 300
+	}
+	if len(c.Hub.Servers) > 0 || len(c.Hub.ConfigFiles) > 0 {
+		c.Hub.Enabled = true
 	}
 }
 
@@ -280,9 +378,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid server.port %d: must be 1-65535", c.Server.Port)
 	}
 	switch c.Tunnel.Provider {
-	case "none", "ngrok", "cloudflared", "tailscale":
+	case "none", "ngrok", "cloudflared", "tailscale", "tailscale-serve":
 	default:
-		return fmt.Errorf("invalid tunnel.provider %q: must be none, ngrok, cloudflared, or tailscale", c.Tunnel.Provider)
+		return fmt.Errorf("invalid tunnel.provider %q: must be none, ngrok, cloudflared, tailscale, or tailscale-serve", c.Tunnel.Provider)
 	}
 	switch c.Policy.Profile {
 	case ProfileFull, ProfileBalanced, ProfileReadOnly:
@@ -302,6 +400,19 @@ func (c *Config) Validate() error {
 	case "gui", "all":
 	default:
 		return fmt.Errorf("invalid ui.overlay_mode %q: must be gui or all", c.UI.OverlayMode)
+	}
+	for name, srv := range c.Hub.Servers {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("hub server name cannot be empty")
+		}
+		if strings.TrimSpace(srv.Command) == "" {
+			return fmt.Errorf("hub server %q requires a command", name)
+		}
+		switch strings.ToLower(strings.TrimSpace(srv.ToolFilter.Mode)) {
+		case "", "allow", "block":
+		default:
+			return fmt.Errorf("hub server %q has invalid tool_filter.mode %q: must be allow or block", name, srv.ToolFilter.Mode)
+		}
 	}
 	return nil
 }

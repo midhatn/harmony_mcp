@@ -232,7 +232,7 @@ func New(opts Options) Overlay {
 		accentB:   250,
 		thickness: thickness,
 		idleMs:    uint32(idle.Milliseconds()),
-		label:     "Gemini is controlling your PC",
+		label:     "Harmony MCP is controlling your PC",
 		readyCh:   make(chan struct{}),
 		doneCh:    make(chan struct{}),
 	}
@@ -254,7 +254,7 @@ func (o *winOverlay) Pulse(label string) {
 		return
 	}
 	if strings.TrimSpace(label) == "" {
-		label = "Gemini is controlling your PC"
+		label = "Harmony MCP is controlling your PC"
 	}
 	o.mu.Lock()
 	o.label = label
@@ -309,8 +309,8 @@ func (o *winOverlay) runLoop() {
 		return
 	}
 
-	borderClass, _ := windows.UTF16PtrFromString("GeminiPCMCPBorderOverlay")
-	pillClass, _ := windows.UTF16PtrFromString("GeminiPCMCPStatusPill")
+	borderClass, _ := windows.UTF16PtrFromString("HarmonyMCPBorderOverlay")
+	pillClass, _ := windows.UTF16PtrFromString("HarmonyMCPStatusPill")
 
 	borderProc := syscall.NewCallback(borderWndProc)
 	pillProc := syscall.NewCallback(pillWndProc)
@@ -332,7 +332,7 @@ func (o *winOverlay) runLoop() {
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcPill)))
 
 	exStyle := uintptr(wsExLayered | wsExTransparent | wsExTopmost | wsExToolWindow | wsExNoActivate)
-	titleBorder, _ := windows.UTF16PtrFromString("Gemini PC Control Border")
+	titleBorder, _ := windows.UTF16PtrFromString("Harmony MCP Border")
 	o.borderHwnd, _, _ = procCreateWindowExW.Call(
 		exStyle,
 		uintptr(unsafe.Pointer(borderClass)),
@@ -345,7 +345,7 @@ func (o *winOverlay) runLoop() {
 	pillW, pillH := 284, 30
 	pillX := (o.screenW - pillW) / 2
 	pillY := 12
-	titlePill, _ := windows.UTF16PtrFromString("Gemini PC Control Status")
+	titlePill, _ := windows.UTF16PtrFromString("Harmony MCP Status")
 	o.pillHwnd, _, _ = procCreateWindowExW.Call(
 		exStyle,
 		uintptr(unsafe.Pointer(pillClass)),
