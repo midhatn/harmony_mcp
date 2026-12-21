@@ -61,8 +61,8 @@ type SoMElement struct {
 
 // ScreenCaptureOptions configures a screenshot capture.
 type ScreenCaptureOptions struct {
-	DisplayIndex    int         // -1 = full virtual desktop (default 0 = primary monitor, -2 = foreground window monitor)
-	WindowHandle    uint64      // non-zero captures a specific window
+	DisplayIndex    int    // -1 = full virtual desktop (default 0 = primary monitor, -2 = foreground window monitor)
+	WindowHandle    uint64 // non-zero captures a specific window
 	RegionX         int
 	RegionY         int
 	RegionW         int
@@ -71,6 +71,7 @@ type ScreenCaptureOptions struct {
 	TargetTokens    int         // optional 32x32 visual-token budget (e.g. 64, 112, 128)
 	Align32         bool        // snap output dimensions to multiples of 32px
 	Quality         int         // JPEG quality 1-95 (default 75)
+	Format          string      // output format: "jpeg" (default), "webp" (lossless VP8L w/ PNG fallback), or "png"
 	SoMElements     []UIElement // optional UI elements to draw as post-downscale [1]..[N] badges
 	SoMMaxElements  int         // max SoM badges drawn (default 60)
 	SkipIfUnchanged bool        // if true and dHash matches PrevFrameHash within DiffThreshold, omit JPEG bytes

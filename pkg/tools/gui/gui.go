@@ -15,8 +15,27 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/sanitize"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
+
+func sanitizeUIElement(el platform.UIElement) platform.UIElement {
+	el.Name = sanitize.Label(el.Name)
+	el.AutomationID = sanitize.Label(el.AutomationID)
+	el.ControlType = sanitize.Label(el.ControlType)
+	return el
+}
+
+func sanitizeUIElements(elems []platform.UIElement) []platform.UIElement {
+	if len(elems) == 0 {
+		return elems
+	}
+	out := make([]platform.UIElement, len(elems))
+	for i, el := range elems {
+		out[i] = sanitizeUIElement(el)
+	}
+	return out
+}
 
 type somSnapshot struct {
 	ID           string
@@ -181,6 +200,7 @@ type screenCaptureInput struct {
 	TargetTokens    int    `json:"target_tokens,omitempty" jsonschema:"Optional 32x32 visual-token budget (e.g. 64, 112, 128 -> 448x256 = 112 visual tokens)"`
 	Align32         bool   `json:"align_32,omitempty" jsonschema:"Snap output width and height to multiples of 32px"`
 	Quality         int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
+	Format          string `json:"format,omitempty" jsonschema:"Image format: jpeg (default), webp (pure-Go lossless VP8L with PNG fallback), or png"`
 	SoM             bool   `json:"som,omitempty" jsonschema:"Draw post-downscale Set-of-Mark [1]..[N] badges onto the screenshot and cache som_id targets for ui_click/gui_batch"`
 	Annotate        bool   `json:"annotate,omitempty" jsonschema:"Alias for som=true"`
 	SoMMaxElements  int    `json:"som_max_elements,omitempty" jsonschema:"Maximum Set-of-Mark badges to draw when som=true (default 60, max 120)"`
@@ -197,8 +217,8 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:  "screen_capture",
 		Title: "Capture Screen Screenshot",
-		Description: "Capture a JPEG screenshot of a monitor, virtual desktop, window, quadrant, or 1:1 ROI crop (zoom_som_id). " +
-			"Supports target_tokens (32px-aligned Q4V1 budget, e.g. 112 -> 448x256), post-downscale Set-of-Mark badges (som=true), " +
+		Description: "Capture a screenshot (JPEG, pure-Go lossless WebP VP8L, or PNG) of a monitor, virtual desktop, window, quadrant, or 1:1 ROI crop (zoom_som_id). " +
+			"Supports format=webp|png|jpeg, target_tokens (32px-aligned Q4V1 budget, e.g. 112 -> 448x256), post-downscale Set-of-Mark badges (som=true), " +
 			"and 64-bit dHash frame dedup (skip_if_unchanged=true returning 0 image bytes when unchanged).",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Capture Screen Screenshot",
@@ -273,7 +293,7 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 				MaxElements:     maxElems,
 				InteractiveOnly: true,
 			}); err == nil {
-				somElems = elems
+				somElems = sanitizeUIElements(elems)
 			}
 		}
 
@@ -296,6 +316,7 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 			TargetTokens:    targetTokens,
 			Align32:         in.Align32 || targetTokens > 0,
 			Quality:         in.Quality,
+			Format:          in.Format,
 			SoMElements:     somElems,
 			SoMMaxElements:  in.SoMMaxElements,
 			SkipIfUnchanged: in.SkipIfUnchanged,
@@ -516,6 +537,7 @@ type guiBatchInput struct {
 	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors; omit to capture the active window's monitor)"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
 	TargetTokens int         `json:"target_tokens,omitempty" jsonschema:"Optional 32x32 visual-token budget when capture_after=true (e.g. 112)"`
+	Format       string      `json:"format,omitempty" jsonschema:"Optional screenshot format when capture_after=true: jpeg (default), webp, or png"`
 	SoM          bool        `json:"som,omitempty" jsonschema:"Draw post-downscale Set-of-Mark badges on capture_after screenshot"`
 }
 
@@ -727,7 +749,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					MaxElements:     60,
 					InteractiveOnly: true,
 				}); err == nil {
-					somElems = elems
+					somElems = sanitizeUIElements(elems)
 				}
 			}
 			res, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
@@ -737,6 +759,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				TargetTokens: in.TargetTokens,
 				Align32:      in.TargetTokens > 0,
 				Quality:      75,
+				Format:       in.Format,
 				SoMElements:  somElems,
 			})
 			if err == nil {
@@ -801,6 +824,8 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return nil, err
 		}
+		title = sanitize.Label(title)
+		elems = sanitizeUIElements(elems)
 
 		// Compact format omits StructuredContent completely to avoid duplicating JSON in model context.
 		if strings.EqualFold(strings.TrimSpace(in.Format), "compact") {
@@ -902,7 +927,7 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies, state *captureSta
 		}); err != nil {
 			return uiClickOutput{}, err
 		}
-		return uiClickOutput{Element: el, SoMID: in.SoMID, Action: act, Status: "ok"}, nil
+		return uiClickOutput{Element: sanitizeUIElement(el), SoMID: in.SoMID, Action: act, Status: "ok"}, nil
 	})
 }
 

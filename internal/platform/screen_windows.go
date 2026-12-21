@@ -45,14 +45,14 @@ const (
 	smCXVirtualScreen = 78
 	smCYVirtualScreen = 79
 
-	srcCopy            = 0x00CC0020
-	captureBlt         = 0x40000000
-	biRGB              = 0
-	dibRGBColors       = 0
-	monitorInfoPrimary        = 1
-	monitorDefaultToNearest   = 2
-	mdtEffectiveDPI           = 0
-	pwRenderFull       = 0x00000002
+	srcCopy                 = 0x00CC0020
+	captureBlt              = 0x40000000
+	biRGB                   = 0
+	dibRGBColors            = 0
+	monitorInfoPrimary      = 1
+	monitorDefaultToNearest = 2
+	mdtEffectiveDPI         = 0
+	pwRenderFull            = 0x00000002
 )
 
 type winRect struct {

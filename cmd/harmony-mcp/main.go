@@ -98,6 +98,8 @@ func cmdStart(args []string) error {
 	host := fs.String("host", "", "Local bind host (default 127.0.0.1, or 0.0.0.0 when --lan is set)")
 	port := fs.Int("port", 0, "Local listen port (default 8765)")
 	lanMode := fs.Bool("lan", false, "Enable zero-cloud private LAN HTTPS (self-signed ECDSA TLS + _mcp._tcp mDNS + QR pairing)")
+	tlsMode := fs.Bool("tls", false, "Enable self-signed ECDSA P-256 LAN TLS and embed cert_sha256=<hex> in the harmony-mcp://pair URI/QR for Android TOFU pinning")
+	tlsEphemeral := fs.Bool("tls-ephemeral", false, "Generate an ephemeral in-memory ECDSA P-256 TLS certificate instead of persisting to disk")
 	handle := fs.String("handle", "", "Harmony handle for QR pairing (default: pc on Windows, mac on macOS, server on Linux/headless)")
 	headless := fs.Bool("headless", false, "Run in headless mode (hide desktop GUI/window tools, disable overlay & tray)")
 	stateful := fs.Bool("stateful", false, "Enable stateful MCP HTTP sessions on /mcp (default stateless)")
@@ -119,6 +121,13 @@ func cmdStart(args []string) error {
 	if *lanMode {
 		cfg.Server.LAN = true
 	}
+	if *tlsMode {
+		cfg.Server.TLS = true
+	}
+	if *tlsEphemeral {
+		cfg.Server.TLSEphemeral = true
+		cfg.Server.TLS = true
+	}
 	if *headless {
 		cfg.Server.Headless = true
 	}
@@ -136,7 +145,7 @@ func cmdStart(args []string) error {
 	}
 	if *host != "" {
 		cfg.Server.Host = *host
-	} else if cfg.Server.LAN && cfg.Server.Host == "127.0.0.1" {
+	} else if (cfg.Server.LAN || cfg.Server.TLS) && cfg.Server.Host == "127.0.0.1" {
 		cfg.Server.Host = "0.0.0.0"
 	}
 	if *port > 0 {
@@ -299,21 +308,27 @@ func cmdStart(args []string) error {
 	}
 
 	var (
-		ln            net.Listener = rawLn
-		lanURL        string
-		tlsFP         string
-		tailscaleURL  string
-		mdnsAdv       *lan.MDNSAdvertiser
-		scheme        = "http"
+		ln           net.Listener = rawLn
+		lanURL       string
+		tlsFP        string
+		tlsSHA256    string
+		tailscaleURL string
+		mdnsAdv      *lan.MDNSAdvertiser
+		scheme       = "http"
 	)
 
-	if cfg.Server.LAN {
-		tlsCert, fp, certErr := lan.EnsureSelfSignedCert(dataDir, nil)
+	if cfg.Server.LAN || cfg.Server.TLS {
+		certDir := dataDir
+		if cfg.Server.TLSEphemeral {
+			certDir = ""
+		}
+		tlsCert, fp, certHex, certErr := lan.EnsureSelfSignedCertWithHex(certDir, nil)
 		if certErr != nil {
 			_ = rawLn.Close()
 			return fmt.Errorf("LAN TLS certificate: %w", certErr)
 		}
 		tlsFP = fp
+		tlsSHA256 = certHex
 		scheme = "https"
 		ln = tls.NewListener(rawLn, &tls.Config{
 			Certificates: []tls.Certificate{tlsCert},
@@ -327,15 +342,17 @@ func cmdStart(args []string) error {
 		}
 	}
 
-	allowTailnet := cfg.Tunnel.Provider == "tailscale-serve" || cfg.Tunnel.Provider == "tailscale" || cfg.Server.LAN
+	allowLAN := cfg.Server.LAN || cfg.Server.TLS
+	allowTailnet := cfg.Tunnel.Provider == "tailscale-serve" || cfg.Tunnel.Provider == "tailscale" || allowLAN
 
 	httpOpts := server.HTTPOptions{
-		AllowLAN:       cfg.Server.LAN,
+		AllowLAN:       allowLAN,
 		AllowTailnet:   allowTailnet,
 		Stateful:       cfg.Server.Stateful,
 		LANURL:         lanURL,
 		TailscaleURL:   tailscaleURL,
 		TLSFingerprint: tlsFP,
+		TLSCertSHA256:  tlsSHA256,
 		Handle:         cfg.Server.Handle,
 		Headless:       cfg.Server.Headless,
 		Hub:            hubMgr,
@@ -349,8 +366,8 @@ func cmdStart(args []string) error {
 	// Start tunnel BEFORE building handler options if needed so TailscaleURL is known for QR/mDNS.
 	var activeTunnel tunnel.Tunnel
 	if cfg.Tunnel.Provider != "none" {
-		if cfg.Server.LAN {
-			fmt.Println("Note: --lan HTTPS and --tunnel cannot share the same TLS listener; using HTTP tunnel target on 127.0.0.1.")
+		if cfg.Server.LAN || cfg.Server.TLS {
+			fmt.Println("Note: --lan/--tls HTTPS and --tunnel cannot share the same TLS listener; using HTTP tunnel target on 127.0.0.1.")
 		}
 		localTarget := fmt.Sprintf("127.0.0.1:%d", listenPort)
 		fmt.Printf("Starting %s tunnel to %s...\n", cfg.Tunnel.Provider, localTarget)
@@ -388,6 +405,7 @@ func cmdStart(args []string) error {
 			"path=/mcp",
 			"tls=1",
 			"fp=" + tlsFP,
+			"cert_sha256=" + tlsSHA256,
 		}
 		if tailscaleURL != "" {
 			txt = append(txt, "ts="+tailscaleURL+"/mcp")
@@ -435,7 +453,7 @@ func cmdStart(args []string) error {
 		pairPrimaryURL = fmt.Sprintf("%s://127.0.0.1:%d", scheme, listenPort)
 	}
 
-	printBanner(cfg, scheme, listenPort, authSrv, pairPrimaryURL, lanURL, tailscaleURL, tlsFP, hubMgr)
+	printBanner(cfg, scheme, listenPort, authSrv, pairPrimaryURL, lanURL, tailscaleURL, tlsFP, tlsSHA256, hubMgr)
 
 	if cfg.UI.TrayActive() && !cfg.Server.Headless {
 		dashURL := fmt.Sprintf("%s://127.0.0.1:%d/ui", scheme, listenPort)
@@ -467,6 +485,7 @@ func cmdStart(args []string) error {
 					URL:          pairPrimaryURL,
 					PIN:          pin,
 					Fingerprint:  tlsFP,
+					CertSHA256:   tlsSHA256,
 					Handle:       cfg.Server.Handle,
 					TailscaleURL: tailscaleURL,
 				})
@@ -489,7 +508,7 @@ func cmdStart(args []string) error {
 	}
 }
 
-func printBanner(cfg *config.Config, scheme string, port int, authSrv *auth.Server, primaryURL, lanURL, tsURL, tlsFP string, hubMgr *hub.Manager) {
+func printBanner(cfg *config.Config, scheme string, port int, authSrv *auth.Server, primaryURL, lanURL, tsURL, tlsFP, tlsSHA256 string, hubMgr *hub.Manager) {
 	pub := authSrv.PublicURL()
 	pin, isPass := authSrv.PairingSecret()
 	hostName, _ := os.Hostname()
@@ -497,6 +516,8 @@ func printBanner(cfg *config.Config, scheme string, port int, authSrv *auth.Serv
 	modeDesc := "localhost-only"
 	if cfg.Server.LAN {
 		modeDesc = "zero-cloud LAN HTTPS + _mcp._tcp mDNS"
+	} else if cfg.Server.TLS {
+		modeDesc = "LAN TOFU HTTPS (--tls)"
 	} else if cfg.Tunnel.Provider == "tailscale-serve" {
 		modeDesc = "private Tailscale Serve (tailnet-only)"
 	} else if cfg.Tunnel.Provider != "none" {
@@ -514,13 +535,16 @@ func printBanner(cfg *config.Config, scheme string, port int, authSrv *auth.Serv
 	if lanURL != "" {
 		fmt.Printf("  LAN MCP URL     : %s/mcp\n", lanURL)
 		fmt.Printf("  LAN TLS SHA-256 : %s\n", tlsFP)
+		if tlsSHA256 != "" {
+			fmt.Printf("  TOFU cert_sha256: %s\n", tlsSHA256)
+		}
 	}
 	if tsURL != "" {
 		fmt.Printf("  Tailnet MCP URL : %s/mcp\n", tsURL)
 	} else if pub != "" {
 		fmt.Printf("  Public MCP URL  : %s/mcp\n", pub)
 	} else if lanURL == "" {
-		fmt.Printf("  Local MCP URL   : %s://127.0.0.1:%d/mcp (pass --lan or --tunnel tailscale-serve for Harmony)\n", scheme, port)
+		fmt.Printf("  Local MCP URL   : %s://127.0.0.1:%d/mcp (pass --lan, --tls, or --tunnel tailscale-serve for Harmony)\n", scheme, port)
 	}
 	if isPass {
 		fmt.Println("  Auth Gate       : Custom passphrase (from config/flag)")
@@ -539,11 +563,12 @@ func printBanner(cfg *config.Config, scheme string, port int, authSrv *auth.Serv
 	}
 	fmt.Println("  ──────────────────────────────────────────────────────────")
 
-	if !isPass && (cfg.Server.LAN || tsURL != "" || pub != "") {
+	if !isPass && (cfg.Server.LAN || cfg.Server.TLS || tsURL != "" || pub != "") {
 		pairURI := lan.BuildPairURI(lan.PairURIParams{
 			URL:          primaryURL,
 			PIN:          pin,
 			Fingerprint:  tlsFP,
+			CertSHA256:   tlsSHA256,
 			Handle:       cfg.Server.Handle,
 			TailscaleURL: tsURL,
 			Name:         hostName,

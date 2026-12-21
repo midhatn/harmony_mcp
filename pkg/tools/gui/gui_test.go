@@ -18,11 +18,12 @@ import (
 )
 
 type mockGUIPlatform struct {
-	mu       sync.Mutex
-	frame    *image.RGBA
-	elements []platform.UIElement
-	clicks   []platform.MouseActionRequest
-	lastOpts platform.ScreenCaptureOptions
+	mu              sync.Mutex
+	frame           *image.RGBA
+	elements        []platform.UIElement
+	clicks          []platform.MouseActionRequest
+	lastOpts        platform.ScreenCaptureOptions
+	lastInspectOpts platform.UIInspectOptions
 }
 
 func newMockGUIPlatform() *mockGUIPlatform {
@@ -46,10 +47,12 @@ func newMockGUIPlatform() *mockGUIPlatform {
 	}
 }
 
-func (m *mockGUIPlatform) InitDPI() error                                             { return nil }
-func (m *mockGUIPlatform) SystemInfo(context.Context) (*platform.SystemInfo, error)   { return &platform.SystemInfo{}, nil }
-func (m *mockGUIPlatform) ClipboardGet(context.Context) (string, error)               { return "", nil }
-func (m *mockGUIPlatform) ClipboardSet(context.Context, string) error                 { return nil }
+func (m *mockGUIPlatform) InitDPI() error { return nil }
+func (m *mockGUIPlatform) SystemInfo(context.Context) (*platform.SystemInfo, error) {
+	return &platform.SystemInfo{}, nil
+}
+func (m *mockGUIPlatform) ClipboardGet(context.Context) (string, error) { return "", nil }
+func (m *mockGUIPlatform) ClipboardSet(context.Context, string) error   { return nil }
 func (m *mockGUIPlatform) ListProcesses(context.Context, string) ([]platform.ProcessInfo, error) {
 	return nil, nil
 }
@@ -95,9 +98,10 @@ func (m *mockGUIPlatform) ManageWindow(context.Context, platform.WindowManageReq
 	return nil, nil
 }
 func (m *mockGUIPlatform) LaunchApp(context.Context, string, string, string) error { return nil }
-func (m *mockGUIPlatform) InspectUI(context.Context, platform.UIInspectOptions) ([]platform.UIElement, string, error) {
+func (m *mockGUIPlatform) InspectUI(_ context.Context, opts platform.UIInspectOptions) ([]platform.UIElement, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.lastInspectOpts = opts
 	return append([]platform.UIElement(nil), m.elements...), "Mock IDE", nil
 }
 func (m *mockGUIPlatform) Notify(context.Context, string, string) error    { return nil }
@@ -263,11 +267,20 @@ func TestMobileVLMPerceptionSoMDedupZoomCompactAndProgress(t *testing.T) {
 
 	// 6. ui_inspect(format="compact") returns compact text with NO duplicated StructuredContent!
 	uiRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "ui_inspect",
-		Arguments: map[string]any{"format": "compact"},
+		Name: "ui_inspect",
+		Arguments: map[string]any{
+			"format":            "compact",
+			"exclude_processes": []string{"1Password.exe", "keepassxc"},
+		},
 	})
 	if err != nil || uiRes.IsError {
 		t.Fatalf("ui_inspect(compact) failed: err=%v res=%+v", err, uiRes)
+	}
+	mockPlat.mu.Lock()
+	gotExclude := append([]string(nil), mockPlat.lastInspectOpts.ExcludeProcesses...)
+	mockPlat.mu.Unlock()
+	if len(gotExclude) != 2 || gotExclude[0] != "1Password.exe" || gotExclude[1] != "keepassxc" {
+		t.Fatalf("expected exclude_processes forwarded to InspectUI, got %v", gotExclude)
 	}
 	if uiRes.StructuredContent != nil {
 		t.Fatalf("expected nil StructuredContent in compact ui_inspect mode to avoid token duplication")

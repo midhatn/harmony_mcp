@@ -7,6 +7,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/sanitize"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
@@ -72,7 +73,7 @@ func registerClipboardGet(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return clipboardGetOutput{}, err
 		}
-		return clipboardGetOutput{Text: text}, nil
+		return clipboardGetOutput{Text: sanitize.Text(text)}, nil
 	})
 }
 
@@ -237,7 +238,7 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
-				{URI: req.Params.URI, MIMEType: "text/plain", Text: text},
+				{URI: req.Params.URI, MIMEType: "text/plain", Text: sanitize.Text(text)},
 			},
 		}, nil
 	})

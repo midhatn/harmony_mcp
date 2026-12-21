@@ -1,14 +1,14 @@
 package platform
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"image/color"
-	"image/jpeg"
 	"math"
 	"math/bits"
 	"strconv"
+
+	"github.com/midhatn/harmony_mcp/internal/imgenc"
 )
 
 // VisualTokenCount returns the number of 32x32 visual patches (Qwen4 Q4V1 grid) for an image.
@@ -239,14 +239,14 @@ func ProcessCapturedFrame(src *image.RGBA, originX, originY int, opts ScreenCapt
 		drawnSoM = DrawSetOfMark(finalImg, originX, originY, srcW, srcH, opts.SoMElements, maxBadges)
 	}
 
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, finalImg, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, fmt.Errorf("jpeg encode: %w", err)
+	encoded, mimeType, err := imgenc.EncodeScreenshot(finalImg, opts.Format, quality)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ScreenCaptureResult{
-		JPEG:         buf.Bytes(),
-		MIMEType:     "image/jpeg",
+		JPEG:         encoded,
+		MIMEType:     mimeType,
 		ImageWidth:   dstW,
 		ImageHeight:  dstH,
 		OriginX:      originX,

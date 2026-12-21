@@ -97,7 +97,7 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 		out.Path = absPath
 		out.SizeBytes = info.Size()
 
-		// Return local images natively as MCP ImageContent so Gemini can directly view them.
+		// Return local images natively as MCP ImageContent so Harmony can directly view them.
 		if mime := imageMIMEType(absPath); mime != "" && !strings.EqualFold(in.Encoding, "base64") {
 			if info.Size() > 4*1024*1024 {
 				return nil, fmt.Errorf("image is %d bytes (exceeds 4MB image read limit)", info.Size())

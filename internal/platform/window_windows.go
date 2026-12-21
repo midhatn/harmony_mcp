@@ -55,8 +55,8 @@ const (
 	dwmwaCloaked  = 14
 
 	hwndTop       = uintptr(0)
-	hwndTopMost   = ^uintptr(0)     // (HWND)-1
-	hwndNoTopMost = ^uintptr(1)     // (HWND)-2
+	hwndTopMost   = ^uintptr(0) // (HWND)-1
+	hwndNoTopMost = ^uintptr(1) // (HWND)-2
 	asfwAny       = uintptr(0xFFFFFFFF)
 )
 

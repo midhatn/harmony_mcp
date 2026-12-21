@@ -13,6 +13,7 @@ type PairURIParams struct {
 	URL          string // primary HTTPS/HTTP endpoint (e.g. https://192.168.1.42:8765 or https://pc.tail.ts.net)
 	PIN          string // 6-digit pairing PIN (e.g. 482-915)
 	Fingerprint  string // optional base64url SHA-256 fingerprint of LAN self-signed TLS cert
+	CertSHA256   string // optional 64-char lowercase hex SHA-256 cert digest for TOFU pinning
 	Handle       string // Harmony device handle (e.g. pc, mac, server)
 	TailscaleURL string // optional secondary Tailscale Serve HTTPS URL for off-LAN roaming
 	Name         string // optional host display name
@@ -35,6 +36,11 @@ func BuildPairURI(p PairURIParams) string {
 	add("url", strings.TrimRight(p.URL, "/"))
 	add("pin", p.PIN)
 	add("fp", p.Fingerprint)
+	certHex := strings.ToLower(strings.TrimSpace(p.CertSHA256))
+	if certHex == "" && p.Fingerprint != "" {
+		certHex = FingerprintToHex(p.Fingerprint)
+	}
+	add("cert_sha256", certHex)
 	add("handle", handle)
 	if p.TailscaleURL != "" && strings.TrimRight(p.TailscaleURL, "/") != strings.TrimRight(p.URL, "/") {
 		add("ts", strings.TrimRight(p.TailscaleURL, "/"))

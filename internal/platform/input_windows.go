@@ -47,13 +47,13 @@ const (
 
 // Exact 64-bit Win32 INPUT struct layouts (40 bytes each on amd64/arm64).
 type mouseInput struct {
-	DX          int32
-	DY          int32
-	MouseData   uint32
-	Flags       uint32
-	Time        uint32
-	_           uint32
-	ExtraInfo   uintptr
+	DX        int32
+	DY        int32
+	MouseData uint32
+	Flags     uint32
+	Time      uint32
+	_         uint32
+	ExtraInfo uintptr
 }
 
 type winMouseInput struct {

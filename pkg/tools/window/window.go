@@ -8,8 +8,26 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/sanitize"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
+
+func sanitizeWindowInfo(w platform.WindowInfo) platform.WindowInfo {
+	w.Title = sanitize.Label(w.Title)
+	w.Process = sanitize.Label(w.Process)
+	return w
+}
+
+func sanitizeWindowList(wins []platform.WindowInfo) []platform.WindowInfo {
+	if len(wins) == 0 {
+		return wins
+	}
+	out := make([]platform.WindowInfo, len(wins))
+	for i, w := range wins {
+		out[i] = sanitizeWindowInfo(w)
+	}
+	return out
+}
 
 // Register adds window management, application launching tools, and the host://windows/open resource.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
@@ -20,7 +38,8 @@ func Register(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type windowListInput struct {
-	Filter string `json:"filter,omitempty" jsonschema:"Optional case-insensitive substring filter on window title or process name"`
+	Filter           string   `json:"filter,omitempty" jsonschema:"Optional case-insensitive substring filter on window title or process name"`
+	ExcludeProcesses []string `json:"exclude_processes,omitempty" jsonschema:"Optional process names to exclude from returned window list"`
 }
 
 type windowListOutput struct {
@@ -43,6 +62,7 @@ func registerWindowList(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return windowListOutput{}, err
 		}
+		wins = sanitizeWindowList(platform.FilterWindowsExcluding(wins, in.ExcludeProcesses))
 		return windowListOutput{Count: len(wins), Windows: wins}, nil
 	})
 }
@@ -85,6 +105,10 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 		})
 		if err != nil {
 			return windowManageOutput{}, err
+		}
+		if win != nil {
+			cp := sanitizeWindowInfo(*win)
+			win = &cp
 		}
 		return windowManageOutput{Action: in.Action, Window: win}, nil
 	})
@@ -138,6 +162,7 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return nil, err
 		}
+		wins = sanitizeWindowList(wins)
 		b, err := json.MarshalIndent(wins, "", "  ")
 		if err != nil {
 			return nil, err

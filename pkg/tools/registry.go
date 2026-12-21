@@ -208,7 +208,7 @@ func decodeInvoker[In any](name string, run func(context.Context, In) (*mcp.Call
 }
 
 // Register adds a typed MCP tool wrapped with policy enforcement and structured audit logging.
-// It omits outputSchema from tools/list (Gemini never uses it) and still returns both text JSON
+// It omits outputSchema from tools/list (Harmony never uses it) and still returns both text JSON
 // content and structured content.
 func Register[In, Out any](
 	srv *mcp.Server,
@@ -247,10 +247,20 @@ func Register[In, Out any](
 			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
 		}
 
-		runCtx, done := deps.Tracker.Start(ctx)
-		defer done()
+		taskID, runCtx, finish := deps.Tracker.StartTask(ctx, tool.Name)
+		if prevProg, ok := runCtx.Value(progressCtxKey{}).(ProgressFunc); ok && prevProg != nil {
+			runCtx = WithProgress(runCtx, func(progress, total float64, message string) {
+				deps.Tracker.UpdateTaskMessage(taskID, message)
+				prevProg(progress, total, message)
+			})
+		} else if taskID != "" {
+			runCtx = WithProgress(runCtx, func(_, _ float64, message string) {
+				deps.Tracker.UpdateTaskMessage(taskID, message)
+			})
+		}
 
 		out, err := handler(runCtx, input)
+		finish(err)
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -325,10 +335,20 @@ func RegisterRaw[In any](
 			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
 		}
 
-		runCtx, done := deps.Tracker.Start(ctx)
-		defer done()
+		taskID, runCtx, finish := deps.Tracker.StartTask(ctx, tool.Name)
+		if prevProg, ok := runCtx.Value(progressCtxKey{}).(ProgressFunc); ok && prevProg != nil {
+			runCtx = WithProgress(runCtx, func(progress, total float64, message string) {
+				deps.Tracker.UpdateTaskMessage(taskID, message)
+				prevProg(progress, total, message)
+			})
+		} else if taskID != "" {
+			runCtx = WithProgress(runCtx, func(_, _ float64, message string) {
+				deps.Tracker.UpdateTaskMessage(taskID, message)
+			})
+		}
 
 		res, err := handler(runCtx, input)
+		finish(err)
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,

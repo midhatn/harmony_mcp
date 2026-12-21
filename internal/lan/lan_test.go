@@ -2,7 +2,10 @@ package lan
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"net"
 	"net/url"
 	"strings"
@@ -148,5 +151,90 @@ func TestMDNSPacketAndQueryMatching(t *testing.T) {
 	// Announcement response should NOT match as a query.
 	if MatchesQuery(pkt, opts) {
 		t.Fatalf("response packet should not match as query")
+	}
+}
+
+func TestCertFingerprintHexAndPairURITOFU(t *testing.T) {
+	// 1. Ephemeral in-memory ECDSA P-256 cert (dir == "").
+	cert, fp, shaHex, err := EnsureSelfSignedCertWithHex("", []string{"harmony-test.local"})
+	if err != nil {
+		t.Fatalf("EnsureSelfSignedCertWithHex(ephemeral): %v", err)
+	}
+	if len(shaHex) != 64 {
+		t.Fatalf("expected 64-char hex cert_sha256, got %q (len=%d)", shaHex, len(shaHex))
+	}
+	wantSum := sha256.Sum256(cert.Certificate[0])
+	wantHex := hex.EncodeToString(wantSum[:])
+	if shaHex != wantHex {
+		t.Fatalf("shaHex mismatch: got %q want %q", shaHex, wantHex)
+	}
+	if gotHex := FingerprintToHex(fp); gotHex != wantHex {
+		t.Fatalf("FingerprintToHex(fp) = %q, want %q", gotHex, wantHex)
+	}
+
+	// 2. Pairing URI embeds cert_sha256=<hex> both explicitly and via automatic derivation from fp.
+	uriExplicit := BuildPairURI(PairURIParams{
+		URL:         "https://192.168.1.42:8765",
+		PIN:         "123-456",
+		Fingerprint: fp,
+		CertSHA256:  shaHex,
+		Handle:      "pc",
+	})
+	u1, err := url.Parse(uriExplicit)
+	if err != nil {
+		t.Fatalf("parse uriExplicit: %v", err)
+	}
+	if u1.Query().Get("cert_sha256") != wantHex {
+		t.Fatalf("expected cert_sha256=%q in pair URI, got %q", wantHex, u1.Query().Get("cert_sha256"))
+	}
+
+	uriDerived := BuildPairURI(PairURIParams{
+		URL:         "https://192.168.1.42:8765",
+		PIN:         "123-456",
+		Fingerprint: fp,
+		Handle:      "pc",
+	})
+	u2, _ := url.Parse(uriDerived)
+	if u2.Query().Get("cert_sha256") != wantHex {
+		t.Fatalf("expected auto-derived cert_sha256=%q, got %q", wantHex, u2.Query().Get("cert_sha256"))
+	}
+
+	// 3. End-to-end TLS handshake TOFU pin verification on loopback.
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		if tc, ok := conn.(*tls.Conn); ok {
+			_ = tc.Handshake()
+		}
+	}()
+
+	clientConn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, // TOFU verification checks exact cert_sha256 below
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	defer clientConn.Close()
+	peers := clientConn.ConnectionState().PeerCertificates
+	if len(peers) == 0 {
+		t.Fatalf("expected peer certificate from TLS server")
+	}
+	peerSum := sha256.Sum256(peers[0].Raw)
+	peerHex := hex.EncodeToString(peerSum[:])
+	if peerHex != u1.Query().Get("cert_sha256") {
+		t.Fatalf("TOFU pin mismatch: peer=%q uri=%q", peerHex, u1.Query().Get("cert_sha256"))
 	}
 }

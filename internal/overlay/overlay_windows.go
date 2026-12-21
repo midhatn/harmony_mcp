@@ -1,4 +1,4 @@
-﻿//go:build windows
+//go:build windows
 
 package overlay
 
@@ -103,11 +103,11 @@ const (
 	fwSemiBold      = 600
 	psSolid         = 0
 
-	hwndTopmost    = ^uintptr(0) // (HWND)-1
-	swpNoActivate  = 0x0010
-	swpNoMove      = 0x0002
-	swpNoSize      = 0x0001
-	swpShowWindow  = 0x0040
+	hwndTopmost   = ^uintptr(0) // (HWND)-1
+	swpNoActivate = 0x0010
+	swpNoMove     = 0x0002
+	swpNoSize     = 0x0001
+	swpShowWindow = 0x0040
 )
 
 type wndClassExW struct {
@@ -227,7 +227,7 @@ func New(opts Options) Overlay {
 		baseR:     r,
 		baseG:     g,
 		baseB:     b,
-		accentR:   96,  // Soft sky blue (#60A5FA) for clean inset vignette gradient
+		accentR:   96, // Soft sky blue (#60A5FA) for clean inset vignette gradient
 		accentG:   165,
 		accentB:   250,
 		thickness: thickness,
@@ -694,7 +694,6 @@ func (o *winOverlay) paintPill(hdc uintptr) {
 	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(txtPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&rc)), dtVCenter|dtSingleLine|dtEndEllipsis)
 }
 
-
 func rgb(r, g, b uint8) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)
 }
@@ -702,7 +701,7 @@ func rgb(r, g, b uint8) uintptr {
 func parseHexColor(hexStr string) (uint8, uint8, uint8) {
 	s := strings.TrimPrefix(strings.TrimSpace(hexStr), "#")
 	if len(s) != 6 {
-		return 66, 133, 244 // #4285F4 Gemini blue
+		return 66, 133, 244 // #4285F4 Harmony blue
 	}
 	v, err := strconv.ParseUint(s, 16, 32)
 	if err != nil {

@@ -74,18 +74,18 @@ type Options struct {
 // Manager supervises downstream local stdio MCP servers with lazy spawn, idle reaping,
 // policy enforcement, audit logging, compact meta-routing, and per-server HTTP proxies.
 type Manager struct {
-	cfg          config.HubConfig
-	pol          *policy.Engine
-	transport    string
-	version      string
-	onActivity   func(toolName, label string)
-	idleTimeout  time.Duration
-	checkEvery   time.Duration
-	mu           sync.RWMutex
-	servers      map[string]*managedServer
-	reapStop     chan struct{}
-	reapDone     chan struct{}
-	closeOnce    sync.Once
+	cfg         config.HubConfig
+	pol         *policy.Engine
+	transport   string
+	version     string
+	onActivity  func(toolName, label string)
+	idleTimeout time.Duration
+	checkEvery  time.Duration
+	mu          sync.RWMutex
+	servers     map[string]*managedServer
+	reapStop    chan struct{}
+	reapDone    chan struct{}
+	closeOnce   sync.Once
 }
 
 // NewManager creates and initializes an embedded stdio MCP Hub manager.

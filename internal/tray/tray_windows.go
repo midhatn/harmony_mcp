@@ -18,35 +18,35 @@ var (
 	shell32  = windows.NewLazySystemDLL("shell32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
-	procDestroyWindow         = user32.NewProc("DestroyWindow")
-	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
-	procGetMessageW           = user32.NewProc("GetMessageW")
-	procTranslateMessage      = user32.NewProc("TranslateMessage")
-	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
-	procPostMessageW          = user32.NewProc("PostMessageW")
-	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
-	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW           = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu           = user32.NewProc("DestroyMenu")
-	procGetCursorPos          = user32.NewProc("GetCursorPos")
-	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
-	procCreateIconIndirect    = user32.NewProc("CreateIconIndirect")
-	procDestroyIcon           = user32.NewProc("DestroyIcon")
-	procGetDC                 = user32.NewProc("GetDC")
-	procReleaseDC             = user32.NewProc("ReleaseDC")
-	procSetTimer              = user32.NewProc("SetTimer")
-	procKillTimer             = user32.NewProc("KillTimer")
-	procCreateCompatibleDC    = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC              = gdi32.NewProc("DeleteDC")
-	procCreateDIBSection      = gdi32.NewProc("CreateDIBSection")
-	procCreateBitmap          = gdi32.NewProc("CreateBitmap")
-	procDeleteObject          = gdi32.NewProc("DeleteObject")
-	procShellNotifyIconW      = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
-	procRtlMoveMemory         = kernel32.NewProc("RtlMoveMemory")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procGetMessageW         = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	procPostMessageW        = user32.NewProc("PostMessageW")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procCreateIconIndirect  = user32.NewProc("CreateIconIndirect")
+	procDestroyIcon         = user32.NewProc("DestroyIcon")
+	procGetDC               = user32.NewProc("GetDC")
+	procReleaseDC           = user32.NewProc("ReleaseDC")
+	procSetTimer            = user32.NewProc("SetTimer")
+	procKillTimer           = user32.NewProc("KillTimer")
+	procCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC            = gdi32.NewProc("DeleteDC")
+	procCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
+	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
+	procDeleteObject        = gdi32.NewProc("DeleteObject")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
+	procRtlMoveMemory       = kernel32.NewProc("RtlMoveMemory")
 )
 
 const (
@@ -241,8 +241,8 @@ func (t *winTray) runLoop() {
 	}
 
 	// Build green (active) and red (paused) 32x32 icons in memory.
-	t.iconActive = createDotIcon(63, 185, 80, 66, 133, 244) // emerald ring + Gemini blue core
-	t.iconPaused = createDotIcon(248, 81, 73, 218, 54, 51) // red ring + red core
+	t.iconActive = createDotIcon(63, 185, 80, 66, 133, 244) // emerald ring + Harmony blue core
+	t.iconPaused = createDotIcon(248, 81, 73, 218, 54, 51)  // red ring + red core
 
 	paused := false
 	if t.cb.IsPaused != nil {

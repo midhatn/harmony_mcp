@@ -70,13 +70,15 @@ func (u UIConfig) SmoothMouseActive() bool {
 
 // ServerConfig configures the local HTTP listener, LAN TLS/mDNS mode, and external base URL.
 type ServerConfig struct {
-	Host      string `yaml:"host"`
-	Port      int    `yaml:"port"`
-	PublicURL string `yaml:"public_url"`
-	LAN       bool   `yaml:"lan"`
-	Handle    string `yaml:"handle"`
-	Headless  bool   `yaml:"headless"`
-	Stateful  bool   `yaml:"stateful"`
+	Host         string `yaml:"host"`
+	Port         int    `yaml:"port"`
+	PublicURL    string `yaml:"public_url"`
+	LAN          bool   `yaml:"lan"`
+	TLS          bool   `yaml:"tls"`
+	TLSEphemeral bool   `yaml:"tls_ephemeral,omitempty"`
+	Handle       string `yaml:"handle"`
+	Headless     bool   `yaml:"headless"`
+	Stateful     bool   `yaml:"stateful"`
 }
 
 // TunnelConfig configures optional automatic HTTPS tunnel launching.
@@ -291,6 +293,9 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := firstEnv("HARMONY_MCP_LAN"); v == "1" || strings.EqualFold(v, "true") {
 		c.Server.LAN = true
+	}
+	if v := firstEnv("HARMONY_MCP_TLS"); v == "1" || strings.EqualFold(v, "true") {
+		c.Server.TLS = true
 	}
 	if v := firstEnv("HARMONY_MCP_HEADLESS"); v == "1" || strings.EqualFold(v, "true") {
 		c.Server.Headless = true

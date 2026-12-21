@@ -37,6 +37,7 @@ type HTTPOptions struct {
 	LANURL         string
 	TailscaleURL   string
 	TLSFingerprint string
+	TLSCertSHA256  string
 	Handle         string
 	Headless       bool
 	Hub            *hub.Manager
@@ -45,12 +46,15 @@ type HTTPOptions struct {
 	OnCancelAll    func()
 }
 
-// NewMCPServer constructs the MCP server and registers all tool packs, resources, and optional Hub meta-router.
+// NewMCPServer constructs the MCP server and registers all tool packs, resources, prompts, tasks, and optional Hub meta-router.
 func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 	if deps.Registry == nil {
 		deps.Registry = tools.NewRegistry()
 	}
-	desc := "Zero-cloud Harmony MCP server for shell, files, mobile-VLM screen vision (Set-of-Mark + dHash dedup), UI automation, mouse/keyboard, window management, and embedded stdio MCP Hub."
+	if deps.Tracker == nil {
+		deps.Tracker = tools.NewExecutionTracker()
+	}
+	desc := "Zero-cloud Harmony MCP server for shell, files, mobile-VLM screen vision (Set-of-Mark + dHash dedup + lossless WebP), UI automation, mouse/keyboard, window management, and embedded stdio MCP Hub."
 	if deps.Headless {
 		desc = "Headless Harmony MCP server for shell, interactive terminals, process management, filesystem operations, system info, and embedded stdio MCP Hub."
 	}
@@ -63,10 +67,19 @@ func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 		WebsiteURL:  "https://github.com/midhatn/harmony_mcp",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Harmony MCP host server. Provides shell execution & interactive sessions (with live progress and Job Object cleanup), process management, filesystem read/write/edit/search/manage, batch_read/batch turn-collapsing meta-tools, and optional embedded stdio MCP Hub (hub_list_servers, hub_search_tools, hub_call). On desktop hosts also provides mobile-VLM screen_capture (target_tokens, som=true, skip_if_unchanged=true, zoom_som_id), ui_inspect (format=compact), ui_click (som_id), mouse/keyboard input, gui_batch (som_click), window/app management, clipboard, notifications, and media control.",
+		Instructions: "Harmony MCP host server. Provides shell execution & interactive sessions (with live progress and Job Object cleanup), process management, filesystem read/write/edit/search/manage, batch_read/batch turn-collapsing meta-tools, MCP resources (harmony://system/info, harmony://clipboard, harmony://windows), prompts (inspect_screen, summarize_workspace), cancellable tasks (tasks/get, tasks/cancel, tasks/list), and optional embedded stdio MCP Hub. On desktop hosts also provides mobile-VLM screen_capture (format=webp|png|jpeg, target_tokens, som=true, skip_if_unchanged=true, zoom_som_id), ui_inspect (format=compact), ui_click (som_id), mouse/keyboard input, gui_batch (som_click), window/app management, clipboard, notifications, and media control.",
+		Capabilities: &mcp.ServerCapabilities{
+			Experimental: map[string]any{
+				"tasks": map[string]any{
+					"get":    true,
+					"cancel": true,
+					"list":   true,
+				},
+			},
+		},
 		SetCacheable: func(_ context.Context, req mcp.Request, c *mcp.Cacheable) {
 			switch req.(type) {
-			case *mcp.ListToolsRequest, *mcp.ListResourcesRequest, *mcp.ListResourceTemplatesRequest:
+			case *mcp.ListToolsRequest, *mcp.ListResourcesRequest, *mcp.ListResourceTemplatesRequest, *mcp.ListPromptsRequest:
 				c.TTLMs = 300000
 				c.CacheScope = "private"
 			}
@@ -81,6 +94,7 @@ func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 		window.Register(srv, deps)
 	}
 	system.Register(srv, deps)
+	registerHarmonyPrimitives(srv, deps)
 	if len(hubMgr) > 0 && hubMgr[0] != nil {
 		hub.RegisterMetaTools(srv, deps, hubMgr[0])
 	}
@@ -249,6 +263,7 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 			"lan_url":         opts.LANURL,
 			"tailscale_url":   opts.TailscaleURL,
 			"tls_fingerprint": opts.TLSFingerprint,
+			"tls_cert_sha256": opts.TLSCertSHA256,
 			"mcp_url":         mcpURLFromPublic(primaryURL),
 			"pair_uri":        pairURIFromOptions(r, authSrv, opts),
 			"pairing_pin":     pin,
@@ -356,6 +371,7 @@ func pairURIFromOptions(r *http.Request, authSrv *auth.Server, opts HTTPOptions)
 		URL:          primaryEndpointURL(r, authSrv, opts),
 		PIN:          pin,
 		Fingerprint:  opts.TLSFingerprint,
+		CertSHA256:   opts.TLSCertSHA256,
 		Handle:       opts.Handle,
 		TailscaleURL: opts.TailscaleURL,
 		Name:         host,

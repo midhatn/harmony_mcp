@@ -11,6 +11,8 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +74,7 @@ $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
 $cr.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
 $cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
 $cr.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::ProcessIdProperty)
 
 $notOffscreen = New-Object System.Windows.Automation.PropertyCondition(
   [System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false
@@ -108,7 +111,7 @@ $interactiveOnlyCond = New-Object System.Windows.Automation.AndCondition(
 [Console]::Out.Flush()
 
 while ($null -ne ($line = [Console]::In.ReadLine())) {
-  $parts = $line.Split('|', 5)
+  $parts = $line.Split('|', 7)
   if ($parts.Length -lt 4) {
     [Console]::Out.WriteLine("[]")
     [Console]::Out.Flush()
@@ -119,8 +122,28 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   $interactiveFlag = ($parts[2] -eq '1')
   $scanBudget = [int]$parts[3]
   if ($scanBudget -le 0) { $scanBudget = 2500 }
+  $excludedPids = New-Object 'System.Collections.Generic.HashSet[int]'
+  if ($parts.Length -ge 5 -and $parts[4] -ne "") {
+    foreach ($pidStr in $parts[4].Split(',')) {
+      $parsedPid = 0
+      if ([int]::TryParse($pidStr, [ref]$parsedPid) -and $parsedPid -gt 0) {
+        [void]$excludedPids.Add($parsedPid)
+      }
+    }
+  }
+  $excludedNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  if ($parts.Length -ge 6 -and $parts[5] -ne "") {
+    foreach ($exName in $parts[5].Split(',')) {
+      $trimmed = $exName.Trim()
+      if ($trimmed -ne "") {
+        [void]$excludedNames.Add($trimmed)
+      }
+    }
+  }
   $queryLower = ""
-  if ($parts.Length -ge 5) { $queryLower = $parts[4].Trim().ToLowerInvariant() }
+  if ($parts.Length -ge 7) { $queryLower = $parts[6].Trim().ToLowerInvariant() }
+  $hasExcludes = ($excludedPids.Count -gt 0 -or $excludedNames.Count -gt 0)
+  $pidDecisionCache = @{}
   try {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($hwndVal))
     if ($null -eq $root) {
@@ -139,6 +162,30 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $count = [math]::Min($found.Count, $scanBudget)
     for ($i = 0; $i -lt $count -and $results.Count -lt $maxElems; $i++) {
       $el = $found.Item($i)
+      if ($hasExcludes) {
+        $elPid = [int]$el.Cached.ProcessId
+        if ($elPid -gt 0) {
+          $skipEl = $false
+          if ($pidDecisionCache.ContainsKey($elPid)) {
+            $skipEl = $pidDecisionCache[$elPid]
+          } else {
+            if ($excludedPids.Contains($elPid)) {
+              $skipEl = $true
+            } elseif ($excludedNames.Count -gt 0) {
+              try {
+                $pName = [System.Diagnostics.Process]::GetProcessById($elPid).ProcessName
+                if ($pName -and $excludedNames.Contains($pName)) {
+                  $skipEl = $true
+                }
+              } catch {}
+            }
+            $pidDecisionCache[$elPid] = $skipEl
+          }
+          if ($skipEl) {
+            continue
+          }
+        }
+      }
       $rect = $el.Cached.BoundingRectangle
       if ([double]::IsInfinity($rect.Width) -or [double]::IsInfinity($rect.Height) -or $rect.Width -le 1 -or $rect.Height -le 1) {
         continue
@@ -251,7 +298,7 @@ func (w *uiaWorker) resetLocked() {
 	w.stdout = nil
 }
 
-func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, interactiveOnly bool, elementBudget int, filterQuery string) ([]UIElement, error) {
+func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, interactiveOnly bool, elementBudget int, filterQuery string, excludedPIDs []uint32, excludedNames []string) ([]UIElement, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -259,22 +306,15 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 		return nil, err
 	}
 
-	interFlag := 0
-	if interactiveOnly {
-		interFlag = 1
-	}
-	if elementBudget <= 0 {
-		elementBudget = 2500
-	}
-	cleanQuery := strings.NewReplacer("\r", " ", "\n", " ", "|", " ").Replace(strings.TrimSpace(filterQuery))
+	reqLine := formatUIAQueryLine(hwnd, maxElements, interactiveOnly, elementBudget, excludedPIDs, excludedNames, filterQuery)
 
-	if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%d|%s\n", hwnd, maxElements, interFlag, elementBudget, cleanQuery); err != nil {
+	if _, err := io.WriteString(w.stdin, reqLine); err != nil {
 		// Retry once on broken pipe.
 		w.resetLocked()
 		if err := w.ensureStartedLocked(); err != nil {
 			return nil, err
 		}
-		if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%d|%s\n", hwnd, maxElements, interFlag, elementBudget, cleanQuery); err != nil {
+		if _, err := io.WriteString(w.stdin, reqLine); err != nil {
 			return nil, err
 		}
 	}
@@ -335,9 +375,113 @@ func sanitizeJSONControlChars(s string) string {
 	return b.String()
 }
 
+func formatUIAQueryLine(hwnd uint64, maxElements int, interactiveOnly bool, elementBudget int, excludedPIDs []uint32, excludedNames []string, filterQuery string) string {
+	interFlag := 0
+	if interactiveOnly {
+		interFlag = 1
+	}
+	if elementBudget <= 0 {
+		elementBudget = 2500
+	}
+
+	var pidBuf strings.Builder
+	for _, pid := range excludedPIDs {
+		if pid == 0 {
+			continue
+		}
+		if pidBuf.Len() > 0 {
+			pidBuf.WriteByte(',')
+		}
+		pidBuf.WriteString(strconv.FormatUint(uint64(pid), 10))
+	}
+
+	fieldCleaner := strings.NewReplacer("\r", "", "\n", "", "|", "", ",", "")
+	var nameBuf strings.Builder
+	for _, name := range excludedNames {
+		cleaned := fieldCleaner.Replace(normalizeProcessName(name))
+		if cleaned == "" {
+			continue
+		}
+		if nameBuf.Len() > 0 {
+			nameBuf.WriteByte(',')
+		}
+		nameBuf.WriteString(cleaned)
+	}
+
+	cleanQuery := strings.NewReplacer("\r", " ", "\n", " ", "|", " ").Replace(strings.TrimSpace(filterQuery))
+	return fmt.Sprintf("%d|%d|%d|%d|%s|%s|%s\n", hwnd, maxElements, interFlag, elementBudget, pidBuf.String(), nameBuf.String(), cleanQuery)
+}
+
+// findExcludedPIDs snapshots running Windows processes and returns the PIDs
+// whose executable names match excludeSet.
+func findExcludedPIDs(excludeSet map[string]struct{}) (map[uint32]struct{}, []uint32) {
+	if len(excludeSet) == 0 {
+		return nil, nil
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, nil
+	}
+	defer windows.CloseHandle(snap)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return nil, nil
+	}
+
+	pidSet := make(map[uint32]struct{})
+	var pids []uint32
+	for {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if isProcessExcludedSet(name, excludeSet) {
+			if _, seen := pidSet[entry.ProcessID]; !seen {
+				pidSet[entry.ProcessID] = struct{}{}
+				pids = append(pids, entry.ProcessID)
+			}
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	return pidSet, pids
+}
+
+func getWindowPID(hwnd uintptr) uint32 {
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	return pid
+}
+
 // InspectUI inspects the Windows UI Automation accessibility tree for the foreground or target window
 // using a warm persistent UIA worker with native ControlType filtering and CacheRequest + FindAll.
 func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error) {
+	return b.inspectUIWith(
+		ctx,
+		opts,
+		func() uintptr {
+			h, _, _ := procGetForegroundWindow.Call()
+			return h
+		},
+		getWindowTitle,
+		getWindowPID,
+		queryProcessName,
+		findExcludedPIDs,
+		globalUIA.query,
+	)
+}
+
+func (b *windowsBackend) inspectUIWith(
+	ctx context.Context,
+	opts UIInspectOptions,
+	getForeground func() uintptr,
+	getTitle func(uintptr) string,
+	getPID func(uintptr) uint32,
+	getProcName func(uint32) string,
+	snapshotExcludedPIDs func(map[string]struct{}) (map[uint32]struct{}, []uint32),
+	queryUIA func(ctx context.Context, hwnd uint64, maxElements int, interactiveOnly bool, elementBudget int, filterQuery string, excludedPIDs []uint32, excludedNames []string) ([]UIElement, error),
+) ([]UIElement, string, error) {
 	maxElements := opts.MaxElements
 	if maxElements <= 0 {
 		maxElements = 150
@@ -348,14 +492,33 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 
 	hwnd := uintptr(opts.WindowHandle)
 	if hwnd == 0 {
-		hwnd, _, _ = procGetForegroundWindow.Call()
+		hwnd = getForeground()
 	}
 	if hwnd == 0 {
 		return nil, "", errors.New("no foreground window found")
 	}
-	winTitle := getWindowTitle(hwnd)
 
-	elems, err := globalUIA.query(ctx, uint64(hwnd), maxElements, opts.InteractiveOnly, opts.ElementBudget, opts.Query)
+	excludeSet := buildExcludedProcessSet(opts.ExcludeProcesses)
+	var excludedPIDs []uint32
+	var excludedNames []string
+	if len(excludeSet) > 0 {
+		hwndPID := getPID(hwnd)
+		if hwndPID != 0 && isProcessExcludedSet(getProcName(hwndPID), excludeSet) {
+			return []UIElement{}, "", nil
+		}
+		pidSet, pids := snapshotExcludedPIDs(excludeSet)
+		if hwndPID != 0 {
+			if _, excluded := pidSet[hwndPID]; excluded {
+				return []UIElement{}, "", nil
+			}
+		}
+		excludedPIDs = pids
+		excludedNames = sortedExcludedNames(excludeSet)
+	}
+
+	winTitle := getTitle(hwnd)
+
+	elems, err := queryUIA(ctx, uint64(hwnd), maxElements, opts.InteractiveOnly, opts.ElementBudget, opts.Query, excludedPIDs, excludedNames)
 	if err != nil {
 		return nil, winTitle, err
 	}

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -188,6 +189,46 @@ func CertFingerprint(cert tls.Certificate) (string, error) {
 	}
 	sum := sha256.Sum256(cert.Certificate[0])
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
+}
+
+// CertFingerprintHex returns the lowercase 64-char hex SHA-256 digest of the leaf DER certificate
+// for Android TOFU pinning (`cert_sha256=<hex>`).
+func CertFingerprintHex(cert tls.Certificate) (string, error) {
+	if len(cert.Certificate) == 0 {
+		return "", fmt.Errorf("certificate has no DER bytes")
+	}
+	sum := sha256.Sum256(cert.Certificate[0])
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// FingerprintToHex converts a 64-char hex or 43-char base64url SHA-256 digest into lowercase hex.
+// Returns "" if fp is not a valid 32-byte SHA-256 digest.
+func FingerprintToHex(fp string) string {
+	s := strings.TrimSpace(fp)
+	if len(s) == 64 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == sha256.Size {
+			return hex.EncodeToString(b)
+		}
+	}
+	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil && len(b) == sha256.Size {
+		return hex.EncodeToString(b)
+	}
+	return ""
+}
+
+// EnsureSelfSignedCertWithHex loads or generates an ECDSA P-256 self-signed TLS certificate
+// (ephemeral in-memory when dir == "", persisted to dir otherwise) and returns both its
+// base64url fingerprint and lowercase hex SHA-256 digest.
+func EnsureSelfSignedCertWithHex(dir string, extraHosts []string) (tls.Certificate, string, string, error) {
+	cert, fp, err := EnsureSelfSignedCert(dir, extraHosts)
+	if err != nil {
+		return tls.Certificate{}, "", "", err
+	}
+	hexFP, err := CertFingerprintHex(cert)
+	if err != nil {
+		return tls.Certificate{}, "", "", err
+	}
+	return cert, fp, hexFP, nil
 }
 
 // EnsureSelfSignedCert loads a valid persisted ECDSA P-256 LAN TLS certificate from dir
