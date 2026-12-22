@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 // Package sanitize strips invisible Unicode format (Cf), control (Cc),
 // bidirectional override, zero-width spoofing, and Unicode Tag characters

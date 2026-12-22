@@ -3,11 +3,15 @@
 # or pass --config path/to/config.yaml
 
 server:
-  # Local bind address (default 127.0.0.1; --lan binds 0.0.0.0 with self-signed ECDSA TLS + _mcp._tcp mDNS)
+  # Local bind address (default 127.0.0.1; --lan or --tls binds 0.0.0.0 with self-signed ECDSA TLS)
   host: "127.0.0.1"
   port: 8765
-  # Enable zero-cloud private LAN HTTPS + mDNS + QR pairing
+  # Enable zero-cloud private LAN HTTPS + _mcp._tcp mDNS + QR pairing (env: HARMONY_MCP_LAN=1)
   lan: false
+  # Enable self-signed ECDSA P-256 HTTPS + cert_sha256=<hex> TOFU pinning in QR (env: HARMONY_MCP_TLS=1)
+  tls: false
+  # Generate an ephemeral in-memory ECDSA P-256 cert instead of persisting lan_tls.{crt,key} to disk
+  tls_ephemeral: false
   # Harmony handle encoded in QR & mDNS ("pc", "mac", or "server")
   handle: "pc"
   # Hide desktop GUI/window tools and disable overlay/tray (auto-enabled on headless Linux)

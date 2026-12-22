@@ -178,7 +178,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 
 	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "fs_edit",
-		Arguments: map[string]any{"path": tmpFile, "old_text": "world", "new_text": "gemini"},
+		Arguments: map[string]any{"path": tmpFile, "old_text": "world", "new_text": "harmony"},
 	}); err != nil || res.IsError {
 		t.Fatalf("fs_edit failed: err=%v res=%+v", err, res)
 	}
@@ -191,7 +191,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 		t.Fatalf("fs_read failed: err=%v res=%+v", err, readRes)
 	}
 	raw, _ := json.Marshal(readRes.StructuredContent)
-	if !strings.Contains(string(raw), "hello gemini") {
+	if !strings.Contains(string(raw), "hello harmony") {
 		t.Fatalf("expected edited content, got %s", string(raw))
 	}
 
@@ -216,13 +216,13 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	// Test shell_exec.
 	shRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_exec",
-		Arguments: map[string]any{"command": "echo gemini-pc-mcp-ok"},
+		Arguments: map[string]any{"command": "echo harmony-mcp-ok"},
 	})
 	if err != nil || shRes.IsError {
 		t.Fatalf("shell_exec failed: err=%v res=%+v", err, shRes)
 	}
 	shRaw, _ := json.Marshal(shRes.StructuredContent)
-	if !strings.Contains(string(shRaw), "gemini-pc-mcp-ok") {
+	if !strings.Contains(string(shRaw), "harmony-mcp-ok") {
 		t.Fatalf("unexpected shell_exec output: %s", string(shRaw))
 	}
 

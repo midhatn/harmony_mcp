@@ -7,10 +7,11 @@ description: Operating playbook for Harmony MCP (harmony-mcp). Use whenever cont
 
 Follow these rules so tasks finish in fewer turns, stay within mobile VLM visual-token budgets, and stay safe on real desktops and servers.
 
-## 1. Silent tools first, vision only when needed
+## 1. Silent tools and MCP primitives first, vision only when needed
 
-- Use `fs_*`, `shell_exec`, `shell_session_*`, `process_*`, `system_info`, and `clipboard_*` whenever a task does not require visual desktop interaction.
+- Read `harmony://system/info`, `harmony://windows`, or `harmony://clipboard` (all automatically sanitized of `Cf`/`Cc` invisible spoofing characters) and use `fs_*`, `shell_exec`, `shell_session_*`, `process_*`, `system_info`, and `clipboard_*` whenever a task does not require visual desktop interaction.
 - Use `hub_list_servers` -> `hub_search_tools` -> `hub_call` whenever a local stdio MCP server (Git, Playwright, Chrome DevTools, Obsidian, Blender, SQLite, etc.) can handle the task directly without pixel clicking.
+- Use `tasks/list`, `tasks/get`, and `tasks/cancel` to track or abort long-running shell/build tasks cleanly.
 
 ## 2. Batch calls to save turns
 
@@ -21,7 +22,7 @@ Follow these rules so tasks finish in fewer turns, stay within mobile VLM visual
 ## 3. Mobile-VLM Perception Ladder
 
 1. Call `ui_inspect(format="compact")` first for fast, low-token (~4x smaller) control discovery.
-2. When vision is needed, call `screen_capture(target_tokens=112, som=true, compact=true, skip_if_unchanged=true)` to stay within 64–128 visual tokens, skip unchanged frames at 0 image bytes, and receive crisp `[1]..[N]` Set-of-Mark targets.
+2. When vision is needed, call `screen_capture(format="webp", target_tokens=112, som=true, compact=true, skip_if_unchanged=true)` to encode crisp pure-Go lossless VP8L WebP within 64–128 visual tokens, skip unchanged frames at 0 image bytes, and receive numbered `[1]..[N]` Set-of-Mark targets.
 3. Click targets directly via `ui_click(som_id=k)` or `gui_batch` step `{"type": "som_click", "som_id": k}`.
 4. For tiny error traces or dense/Arabic text, call `screen_capture(zoom_som_id=k)` for a 1:1 native-resolution ROI crop.
 

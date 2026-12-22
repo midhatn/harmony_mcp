@@ -1,59 +1,87 @@
 name: Release Attestation
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub Release tag to verify and attest (e.g. v1.1.0)"
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
   id-token: write
   attestations: write
 
 jobs:
-  build-and-attest:
+  verify-and-attest:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Build reproducible pure-Go release binaries
+      - name: Verify 5-target pure-Go source build matrix (CGO_ENABLED=0)
         env:
           CGO_ENABLED: "0"
-          VERSION: ${{ github.ref_name }}
         run: |
-          mkdir -p dist
-          LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=${VERSION}"
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/harmony-mcp-windows-amd64.exe ./cmd/harmony-mcp
-          GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/harmony-mcp-windows-arm64.exe ./cmd/harmony-mcp
-          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/harmony-mcp-linux-amd64       ./cmd/harmony-mcp
-          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/harmony-mcp-linux-arm64       ./cmd/harmony-mcp
-          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/harmony-mcp-darwin-arm64      ./cmd/harmony-mcp
-          (cd dist && sha256sum harmony-mcp-* > checksums.txt)
-          cat dist/checksums.txt
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=${VER}"
+          mkdir -p build_verify
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=linux   GOARCH=amd64 go vet ./...
+          GOOS=linux   GOARCH=arm64 go vet ./...
+          GOOS=darwin  GOARCH=amd64 go vet ./...
+          GOOS=darwin  GOARCH=arm64 go vet ./...
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_windows_amd64.exe ./cmd/harmony-mcp
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_linux_amd64       ./cmd/harmony-mcp
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_linux_arm64       ./cmd/harmony-mcp
+          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_darwin_amd64      ./cmd/harmony-mcp
+          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_darwin_arm64      ./cmd/harmony-mcp
+          ls -lh build_verify/
 
-      - name: Attest build provenance (keyless OIDC)
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            dist/harmony-mcp-*
-            dist/checksums.txt
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: harmony-mcp-binaries
-          path: dist/
-
-      - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Download published release archives & verify checksums.txt
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/harmony-mcp-* dist/checksums.txt \
-            --title "Harmony MCP ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          mkdir -p dist
+          gh release download "${RELEASE_TAG}" --dir dist \
+            --pattern "harmony-mcp_${VER}_windows_amd64.zip" \
+            --pattern "harmony-mcp_${VER}_linux_amd64.tar.gz" \
+            --pattern "harmony-mcp_${VER}_linux_arm64.tar.gz" \
+            --pattern "harmony-mcp_${VER}_darwin_amd64.tar.gz" \
+            --pattern "harmony-mcp_${VER}_darwin_arm64.tar.gz" \
+            --pattern "checksums.txt"
+          for f in \
+            "harmony-mcp_${VER}_windows_amd64.zip" \
+            "harmony-mcp_${VER}_linux_amd64.tar.gz" \
+            "harmony-mcp_${VER}_linux_arm64.tar.gz" \
+            "harmony-mcp_${VER}_darwin_amd64.tar.gz" \
+            "harmony-mcp_${VER}_darwin_arm64.tar.gz" \
+            "checksums.txt"; do
+            test -s "dist/${f}" || { echo "Missing release asset: ${f}" >&2; exit 1; }
+          done
+          (cd dist && sha256sum -c checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Attest published release archives (keyless OIDC)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/harmony-mcp_*.tar.gz
+            dist/harmony-mcp_*.zip
+            dist/checksums.txt

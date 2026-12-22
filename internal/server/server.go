@@ -27,7 +27,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "0.2.0-dev"
+var Version = "1.1.0-dev"
 
 // HTTPOptions configures LAN/Tailnet host allowlisting, QR pairing metadata, Control SSE, and embedded Hub routes.
 type HTTPOptions struct {

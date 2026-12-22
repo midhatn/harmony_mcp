@@ -6,8 +6,30 @@ This project is derived from gemini-pc-mcp:
   Copyright (c) 2026 Waddah Ali (Waddah0-0)
   Licensed under the MIT License (see LICENSE).
 
-Major additions in Harmony MCP include zero-cloud private LAN TLS + mDNS + QR
-pairing, Tailscale Serve private tailnet integration, Mobile-VLM Set-of-Mark
-and dHash frame deduplication perception, live MCP progress notifications with
-Win32 Job Object process-tree cleanup, bidirectional SSE control sync, an
-embedded stdio MCP Hub, and cross-platform --headless server support.
+Major additions in Harmony MCP (MIT-licensed, pure-Go CGO_ENABLED=0) include:
+  - Zero-cloud private LAN ECDSA P-256 TLS (--lan, --tls, --tls-ephemeral) with
+    TOFU SHA-256 pinning (fp + cert_sha256), pure-Go _mcp._tcp.local. mDNS, and
+    terminal/SVG QR pairing
+  - Private Tailscale Serve (--tunnel tailscale-serve) tailnet integration
+  - Mobile-VLM perception pipeline: post-downscale Set-of-Mark badges, 64-bit
+    dHash frame deduplication, 1:1 native ROI zoom, and pure-Go RFC 9649 VP8L
+    lossless WebP encoding (internal/imgenc)
+  - MCP 2026-07-28 primitives: resources (harmony://system/info,
+    harmony://clipboard, harmony://windows), prompts (inspect_screen,
+    summarize_workspace), and cancellable tasks (tasks/get, tasks/cancel,
+    tasks/list)
+  - Indirect prompt-injection sanitizer stripping Unicode Cf/Cc/bidi/Tag control
+    characters from clipboard, window, and UI metadata (internal/sanitize)
+  - Live MCP progress notifications with Win32 Job Object / Unix process-group
+    process-tree cleanup and bidirectional SSE control sync
+  - Cross-platform Windows (Win32/UIA), Linux (X11/Wayland + /proc), macOS
+    (screencapture/osascript/pbcopy), and --headless server drivers
+  - Embedded universal stdio MCP Hub (/mcp/s/{name} + 3-tool meta-router)
+
+Sibling repositories in the Harmony 4-Repo Ecosystem:
+  - Bare-metal Hexagon v81/v79/v85 DSP & ARM64 C11 Engine (Apache-2.0):
+      https://github.com/midhatn/harmony-hexagon-v81
+  - Harmony: Offline Private AI Android Client (Apache-2.0):
+      https://github.com/midhatn/harmony-android
+  - Quantized Model Hub & Manifests (Apache-2.0 / MIT / AudarAI Open License v1.0):
+      https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81

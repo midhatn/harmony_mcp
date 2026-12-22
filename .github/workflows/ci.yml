@@ -18,11 +18,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -race -v ./...
+        run: go test -race -count=1 -v ./...
       - name: Build Windows binary (CGO_ENABLED=0)
         env:
           CGO_ENABLED: "0"
-        run: go build -trimpath -ldflags="-s -w" -o bin\harmony-mcp.exe .\cmd\harmony-mcp
+        run: go build -trimpath -ldflags="-s -w -buildid=" -o bin\harmony-mcp.exe .\cmd\harmony-mcp
 
   test-linux-and-cross-compile:
     runs-on: ubuntu-latest
@@ -32,16 +32,27 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
-      - name: Vet Linux build
-        run: go vet ./...
-      - name: Test all packages with race detector on Linux
-        run: go test -race -v ./...
-      - name: Cross-compile pure-Go binaries (windows/amd64, linux/amd64, darwin/arm64)
+      - name: Vet all 5 target OS/arch pairs
         env:
           CGO_ENABLED: "0"
         run: |
+          set -euo pipefail
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=linux   GOARCH=amd64 go vet ./...
+          GOOS=linux   GOARCH=arm64 go vet ./...
+          GOOS=darwin  GOARCH=amd64 go vet ./...
+          GOOS=darwin  GOARCH=arm64 go vet ./...
+      - name: Test all packages with race detector on Linux
+        run: go test -race -count=1 -v ./...
+      - name: Cross-compile all 5 pure-Go release targets (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
           mkdir -p dist
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/harmony-mcp-windows-amd64.exe ./cmd/harmony-mcp
-          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/harmony-mcp-linux-amd64       ./cmd/harmony-mcp
-          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/harmony-mcp-darwin-arm64      ./cmd/harmony-mcp
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o dist/harmony-mcp_windows_amd64.exe ./cmd/harmony-mcp
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o dist/harmony-mcp_linux_amd64       ./cmd/harmony-mcp
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w -buildid=" -o dist/harmony-mcp_linux_arm64       ./cmd/harmony-mcp
+          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o dist/harmony-mcp_darwin_amd64      ./cmd/harmony-mcp
+          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w -buildid=" -o dist/harmony-mcp_darwin_arm64      ./cmd/harmony-mcp
           ls -lh dist/
