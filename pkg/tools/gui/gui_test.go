@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -252,9 +253,17 @@ func TestMobileVLMPerceptionSoMDedupZoomCompactAndProgress(t *testing.T) {
 		t.Fatalf("unexpected SoM clicks: %+v", clicks)
 	}
 
-	progMu.Lock()
-	pCount := len(progressEvents)
-	progMu.Unlock()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	pCount := 0
+	for {
+		progMu.Lock()
+		pCount = len(progressEvents)
+		progMu.Unlock()
+		if pCount >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if pCount < 2 {
 		t.Fatalf("expected >= 2 progress notifications from gui_batch, got %d", pCount)
 	}
