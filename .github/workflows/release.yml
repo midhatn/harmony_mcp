@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: MIT
+name: Build & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to build, publish assets to, and attest (e.g. v1.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag format
+        id: validate_tag
+        env:
+          RAW_RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_RELEASE_TAG}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.validate_tag.outputs.tag }}
+
+      - name: Setup Go
+        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Build & package 5 pure-Go release archives (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+          RELEASE_TAG: ${{ steps.validate_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=${VER}"
+          mkdir -p stage dist
+          for pair in windows:amd64 linux:amd64 linux:arm64 darwin:amd64 darwin:arm64; do
+            os="${pair%:*}"
+            arch="${pair#*:}"
+            ext=""
+            [[ "${os}" == "windows" ]] && ext=".exe"
+            GOOS="${os}" GOARCH="${arch}" go vet ./...
+            mkdir -p "stage/${os}_${arch}"
+            GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "stage/${os}_${arch}/harmony-mcp${ext}" ./cmd/harmony-mcp
+            cp README.md LICENSE "stage/${os}_${arch}/"
+            if [[ "${os}" == "windows" ]]; then
+              (cd "stage/${os}_${arch}" && zip -q "../../dist/harmony-mcp_${VER}_${os}_${arch}.zip" harmony-mcp.exe README.md LICENSE)
+            else
+              tar -czf "dist/harmony-mcp_${VER}_${os}_${arch}.tar.gz" -C "stage/${os}_${arch}" harmony-mcp README.md LICENSE
+            fi
+          done
+          (cd dist && sha256sum harmony-mcp_${VER}_*.tar.gz harmony-mcp_${VER}_*.zip > checksums.txt && cat checksums.txt)
+
+      - name: Upload archives to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.validate_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" --title "Harmony MCP ${RELEASE_TAG}" --generate-notes
+          fi
+          gh release upload "${RELEASE_TAG}" --clobber \
+            "dist/harmony-mcp_${VER}_windows_amd64.zip" \
+            "dist/harmony-mcp_${VER}_linux_amd64.tar.gz" \
+            "dist/harmony-mcp_${VER}_linux_arm64.tar.gz" \
+            "dist/harmony-mcp_${VER}_darwin_amd64.tar.gz" \
+            "dist/harmony-mcp_${VER}_darwin_arm64.tar.gz" \
+            "dist/checksums.txt"
+
+      - name: Attest release archives (keyless OIDC)
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: |
+            dist/harmony-mcp_*.tar.gz
+            dist/harmony-mcp_*.zip
