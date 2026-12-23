@@ -51,18 +51,20 @@ jobs:
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
           LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=${VER}"
-          mkdir -p build_verify
+          BUILD_DIR="${RUNNER_TEMP}/harmony_mcp_build_verify"
+          rm -rf "${BUILD_DIR}"
+          mkdir -p "${BUILD_DIR}"
           GOOS=windows GOARCH=amd64 go vet ./...
           GOOS=linux   GOARCH=amd64 go vet ./...
           GOOS=linux   GOARCH=arm64 go vet ./...
           GOOS=darwin  GOARCH=amd64 go vet ./...
           GOOS=darwin  GOARCH=arm64 go vet ./...
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_windows_amd64.exe ./cmd/harmony-mcp
-          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_linux_amd64       ./cmd/harmony-mcp
-          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_linux_arm64       ./cmd/harmony-mcp
-          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_darwin_amd64      ./cmd/harmony-mcp
-          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_darwin_arm64      ./cmd/harmony-mcp
-          ls -lh build_verify/
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/harmony-mcp_windows_amd64.exe" ./cmd/harmony-mcp
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/harmony-mcp_linux_amd64"       ./cmd/harmony-mcp
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/harmony-mcp_linux_arm64"       ./cmd/harmony-mcp
+          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/harmony-mcp_darwin_amd64"      ./cmd/harmony-mcp
+          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o "${BUILD_DIR}/harmony-mcp_darwin_arm64"      ./cmd/harmony-mcp
+          ls -lh "${BUILD_DIR}/"
 
       - name: Download published release archives & verify byte-for-byte reproducibility against source builds
         env:
@@ -71,8 +73,12 @@ jobs:
         run: |
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
-          mkdir -p dist dist_verify
-          gh release download "${RELEASE_TAG}" --dir dist \
+          BUILD_DIR="${RUNNER_TEMP}/harmony_mcp_build_verify"
+          DIST_DIR="${RUNNER_TEMP}/harmony_mcp_dist_dl"
+          VERIFY_DIR="${RUNNER_TEMP}/harmony_mcp_dist_verify"
+          rm -rf "${DIST_DIR}" "${VERIFY_DIR}"
+          mkdir -p "${DIST_DIR}" "${VERIFY_DIR}"
+          gh release download "${RELEASE_TAG}" --dir "${DIST_DIR}" \
             --pattern "harmony-mcp_${VER}_windows_amd64.zip" \
             --pattern "harmony-mcp_${VER}_linux_amd64.tar.gz" \
             --pattern "harmony-mcp_${VER}_linux_arm64.tar.gz" \
@@ -86,12 +92,12 @@ jobs:
             "harmony-mcp_${VER}_darwin_amd64.tar.gz" \
             "harmony-mcp_${VER}_darwin_arm64.tar.gz" \
             "checksums.txt"; do
-            test -s "dist/${f}" || { echo "Missing release asset: ${f}" >&2; exit 1; }
+            test -s "${DIST_DIR}/${f}" || { echo "Missing release asset: ${f}" >&2; exit 1; }
           done
-          (cd dist && sha256sum -c checksums.txt)
+          (cd "${DIST_DIR}" && sha256sum -c checksums.txt)
 
           # Extract every published archive and enforce exact byte-for-byte SHA-256 equality
-          # against the freshly built deterministic binaries in build_verify/ before attesting.
+          # against the freshly built deterministic binaries in BUILD_DIR before attesting.
           verify_binary() {
             local expected_bin="$1"
             local extracted_bin="$2"
@@ -106,19 +112,19 @@ jobs:
             echo "VERIFIED byte-for-byte: ${expected_bin} == ${extracted_bin} (${want})"
           }
 
-          mkdir -p dist_verify/windows_amd64
-          unzip -q "dist/harmony-mcp_${VER}_windows_amd64.zip" -d dist_verify/windows_amd64
-          verify_binary "build_verify/harmony-mcp_windows_amd64.exe" "dist_verify/windows_amd64/harmony-mcp.exe"
+          mkdir -p "${VERIFY_DIR}/windows_amd64"
+          unzip -q "${DIST_DIR}/harmony-mcp_${VER}_windows_amd64.zip" -d "${VERIFY_DIR}/windows_amd64"
+          verify_binary "${BUILD_DIR}/harmony-mcp_windows_amd64.exe" "${VERIFY_DIR}/windows_amd64/harmony-mcp.exe"
 
           for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
-            mkdir -p "dist_verify/${target}"
-            tar -xzf "dist/harmony-mcp_${VER}_${target}.tar.gz" -C "dist_verify/${target}"
-            verify_binary "build_verify/harmony-mcp_${target}" "dist_verify/${target}/harmony-mcp"
+            mkdir -p "${VERIFY_DIR}/${target}"
+            tar -xzf "${DIST_DIR}/harmony-mcp_${VER}_${target}.tar.gz" -C "${VERIFY_DIR}/${target}"
+            verify_binary "${BUILD_DIR}/harmony-mcp_${target}" "${VERIFY_DIR}/${target}/harmony-mcp"
           done
 
       - name: Attest verified release archives (keyless OIDC)
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: |
-            dist/harmony-mcp_*.tar.gz
-            dist/harmony-mcp_*.zip
+            ${{ runner.temp }}/harmony_mcp_dist_dl/harmony-mcp_*.tar.gz
+            ${{ runner.temp }}/harmony_mcp_dist_dl/harmony-mcp_*.zip

@@ -50,23 +50,26 @@ jobs:
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
           LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=${VER}"
-          mkdir -p stage dist
+          STAGE_DIR="${RUNNER_TEMP}/harmony_mcp_stage"
+          DIST_DIR="${RUNNER_TEMP}/harmony_mcp_dist"
+          rm -rf "${STAGE_DIR}" "${DIST_DIR}"
+          mkdir -p "${STAGE_DIR}" "${DIST_DIR}"
           for pair in windows:amd64 linux:amd64 linux:arm64 darwin:amd64 darwin:arm64; do
             os="${pair%:*}"
             arch="${pair#*:}"
             ext=""
             [[ "${os}" == "windows" ]] && ext=".exe"
             GOOS="${os}" GOARCH="${arch}" go vet ./...
-            mkdir -p "stage/${os}_${arch}"
-            GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "stage/${os}_${arch}/harmony-mcp${ext}" ./cmd/harmony-mcp
-            cp README.md LICENSE "stage/${os}_${arch}/"
+            mkdir -p "${STAGE_DIR}/${os}_${arch}"
+            GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${STAGE_DIR}/${os}_${arch}/harmony-mcp${ext}" ./cmd/harmony-mcp
+            cp README.md LICENSE "${STAGE_DIR}/${os}_${arch}/"
             if [[ "${os}" == "windows" ]]; then
-              (cd "stage/${os}_${arch}" && zip -q "../../dist/harmony-mcp_${VER}_${os}_${arch}.zip" harmony-mcp.exe README.md LICENSE)
+              (cd "${STAGE_DIR}/${os}_${arch}" && zip -q "${DIST_DIR}/harmony-mcp_${VER}_${os}_${arch}.zip" harmony-mcp.exe README.md LICENSE)
             else
-              tar -czf "dist/harmony-mcp_${VER}_${os}_${arch}.tar.gz" -C "stage/${os}_${arch}" harmony-mcp README.md LICENSE
+              tar -czf "${DIST_DIR}/harmony-mcp_${VER}_${os}_${arch}.tar.gz" -C "${STAGE_DIR}/${os}_${arch}" harmony-mcp README.md LICENSE
             fi
           done
-          (cd dist && sha256sum harmony-mcp_${VER}_*.tar.gz harmony-mcp_${VER}_*.zip > checksums.txt && cat checksums.txt)
+          (cd "${DIST_DIR}" && sha256sum harmony-mcp_${VER}_*.tar.gz harmony-mcp_${VER}_*.zip > checksums.txt && cat checksums.txt)
 
       - name: Upload archives to GitHub Release
         env:
@@ -75,20 +78,21 @@ jobs:
         run: |
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
+          DIST_DIR="${RUNNER_TEMP}/harmony_mcp_dist"
           if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" --title "Harmony MCP ${RELEASE_TAG}" --generate-notes
           fi
           gh release upload "${RELEASE_TAG}" --clobber \
-            "dist/harmony-mcp_${VER}_windows_amd64.zip" \
-            "dist/harmony-mcp_${VER}_linux_amd64.tar.gz" \
-            "dist/harmony-mcp_${VER}_linux_arm64.tar.gz" \
-            "dist/harmony-mcp_${VER}_darwin_amd64.tar.gz" \
-            "dist/harmony-mcp_${VER}_darwin_arm64.tar.gz" \
-            "dist/checksums.txt"
+            "${DIST_DIR}/harmony-mcp_${VER}_windows_amd64.zip" \
+            "${DIST_DIR}/harmony-mcp_${VER}_linux_amd64.tar.gz" \
+            "${DIST_DIR}/harmony-mcp_${VER}_linux_arm64.tar.gz" \
+            "${DIST_DIR}/harmony-mcp_${VER}_darwin_amd64.tar.gz" \
+            "${DIST_DIR}/harmony-mcp_${VER}_darwin_arm64.tar.gz" \
+            "${DIST_DIR}/checksums.txt"
 
       - name: Attest release archives (keyless OIDC)
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: |
-            dist/harmony-mcp_*.tar.gz
-            dist/harmony-mcp_*.zip
+            ${{ runner.temp }}/harmony_mcp_dist/harmony-mcp_*.tar.gz
+            ${{ runner.temp }}/harmony_mcp_dist/harmony-mcp_*.zip
