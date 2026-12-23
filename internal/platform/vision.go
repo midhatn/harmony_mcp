@@ -32,10 +32,14 @@ func ComputeTargetDimensions(srcW, srcH, maxW, targetTokens int, align32 bool) (
 
 	if targetTokens > 0 {
 		// Keep native 1:1 resolution when the capture already fits within the visual-token budget
-		// (ideal for 1:1 ROI zoom crops and Waraqa OCR).
+		// (ideal for 1:1 ROI zoom crops and Waraqa OCR), never upscaling or exceeding maxW.
 		if VisualTokenCount(srcW, srcH) <= targetTokens && (maxW <= 0 || srcW <= maxW) {
 			if align32 {
-				return snap32(srcW), snap32(srcH)
+				wLim := srcW
+				if maxW > 0 && maxW < wLim {
+					wLim = maxW
+				}
+				return floor32(wLim), floor32(srcH)
 			}
 			return srcW, srcH
 		}
@@ -94,10 +98,32 @@ func ComputeTargetDimensions(srcW, srcH, maxW, targetTokens int, align32 bool) (
 		}
 	}
 	if align32 {
-		dstW = snap32(dstW)
-		dstH = snap32(dstH)
+		wLim := srcW
+		if maxW > 0 && maxW < wLim {
+			wLim = maxW
+		}
+		dstW = snap32Bounded(dstW, wLim)
+		dstH = snap32Bounded(dstH, srcH)
 	}
 	return dstW, dstH
+}
+
+func floor32(v int) int {
+	if v < 32 {
+		if v < 1 {
+			return 1
+		}
+		return v
+	}
+	return (v / 32) * 32
+}
+
+func snap32Bounded(v, upper int) int {
+	n := snap32(v)
+	if upper > 0 && n > upper {
+		return floor32(upper)
+	}
+	return n
 }
 
 func snap32(v int) int {

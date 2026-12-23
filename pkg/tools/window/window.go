@@ -4,10 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/midhatn/harmony_mcp/internal/config"
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/policy"
 	"github.com/midhatn/harmony_mcp/internal/sanitize"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
@@ -137,14 +144,179 @@ func registerAppLaunch(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(true),
 		},
 	}, func(ctx context.Context, in appLaunchInput) (appLaunchOutput, error) {
-		if in.Target == "" {
+		target := strings.TrimSpace(in.Target)
+		if target == "" {
 			return appLaunchOutput{}, errors.New("target is required")
 		}
-		if err := deps.Platform.LaunchApp(ctx, in.Target, in.Args, in.WorkingDir); err != nil {
+		if err := validateAppLaunchPolicy(deps.Policy, target, in.Args, in.WorkingDir); err != nil {
 			return appLaunchOutput{}, err
 		}
-		return appLaunchOutput{Target: in.Target, Status: "launched"}, nil
+		if err := deps.Platform.LaunchApp(ctx, target, in.Args, in.WorkingDir); err != nil {
+			return appLaunchOutput{}, err
+		}
+		return appLaunchOutput{Target: target, Status: "launched"}, nil
 	})
+}
+
+var blockedLaunchInterpreters = map[string]struct{}{
+	"cmd":        {},
+	"powershell": {},
+	"pwsh":       {},
+	"sh":         {},
+	"bash":       {},
+	"zsh":        {},
+	"dash":       {},
+	"fish":       {},
+	"csh":        {},
+	"tcsh":       {},
+	"ksh":        {},
+	"wscript":    {},
+	"cscript":    {},
+	"mshta":      {},
+	"rundll32":   {},
+	"regsvr32":   {},
+	"certutil":   {},
+	"bitsadmin":  {},
+	"osascript":  {},
+}
+
+var blockedScriptExts = map[string]struct{}{
+	".bat": {},
+	".cmd": {},
+	".ps1": {},
+	".vbs": {},
+	".vbe": {},
+	".js":  {},
+	".jse": {},
+	".wsf": {},
+	".wsh": {},
+	".hta": {},
+	".sh":  {},
+}
+
+func validateAppLaunchPolicy(pol *policy.Engine, target, args, workingDir string) error {
+	if pol == nil {
+		return nil
+	}
+	if strings.HasPrefix(target, `\\`) || strings.HasPrefix(target, `//`) {
+		return fmt.Errorf("%w: UNC/network share targets are not permitted in app_launch", policy.ErrPathDenied)
+	}
+	if strings.TrimSpace(workingDir) != "" {
+		if err := pol.CheckPath(workingDir, false); err != nil {
+			return err
+		}
+	}
+
+	// Enforce command safety rules (balanced denylist + kill-switch + readonly profile).
+	fullCmd := strings.TrimSpace(target + " " + args)
+	if err := pol.CheckCommand(fullCmd); err != nil {
+		return err
+	}
+
+	// Handle URI schemes explicitly (only http/https/mailto/file allowed).
+	if strings.Contains(target, "://") || (strings.Contains(target, ":") && !looksLikeWindowsDrive(target)) {
+		u, err := url.Parse(target)
+		if err == nil && u.Scheme != "" {
+			scheme := strings.ToLower(u.Scheme)
+			switch scheme {
+			case "http", "https", "mailto":
+				return nil
+			case "file":
+				localPath := u.Path
+				if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+					return fmt.Errorf("%w: remote file:// host %q is not permitted", policy.ErrPathDenied, u.Host)
+				}
+				return pol.CheckPath(filepath.FromSlash(localPath), false)
+			default:
+				return fmt.Errorf("%w: URI scheme %q is not permitted in app_launch", policy.ErrCmdDenied, scheme)
+			}
+		}
+	}
+
+	// Reject shell/script interpreters when shell_exec is disabled or under balanced profile.
+	isRestrictedShell := pol.Profile() == config.ProfileBalanced || !pol.ToolAllowed("shell_exec", false)
+	if isRestrictedShell && isShellOrScriptTarget(target) {
+		return fmt.Errorf("%w: launching shell or script interpreter %q via app_launch is not permitted under active policy", policy.ErrToolDenied, target)
+	}
+
+	// Enforce allowed_paths / denied_paths for filesystem paths (or existing local files).
+	if looksLikeFilesystemPath(target) {
+		if err := pol.CheckPath(target, false); err != nil {
+			return err
+		}
+	}
+	// Also check any path-like tokens passed in args against CheckPath (blocks opening denied files via notepad, etc.).
+	for _, tok := range splitLaunchArgs(args) {
+		if strings.HasPrefix(tok, `\\`) || strings.HasPrefix(tok, `//`) {
+			return fmt.Errorf("%w: UNC/network share argument %q is not permitted in app_launch", policy.ErrPathDenied, tok)
+		}
+		if looksLikeFilesystemPath(tok) && !strings.HasPrefix(tok, "-") {
+			if err := pol.CheckPath(tok, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func splitLaunchArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	hasTok := false
+	for _, r := range s {
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+			hasTok = true
+			continue
+		}
+		if r == '"' && !inSingle {
+			inDouble = !inDouble
+			hasTok = true
+			continue
+		}
+		if (r == ' ' || r == '\t') && !inSingle && !inDouble {
+			if hasTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				hasTok = false
+			}
+			continue
+		}
+		cur.WriteRune(r)
+		hasTok = true
+	}
+	if hasTok {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func looksLikeWindowsDrive(s string) bool {
+	return len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':'
+}
+
+func looksLikeFilesystemPath(target string) bool {
+	if strings.ContainsAny(target, `/\`) || looksLikeWindowsDrive(target) ||
+		strings.HasPrefix(target, ".") || strings.HasPrefix(target, "~") {
+		return true
+	}
+	if _, err := os.Stat(target); err == nil {
+		return true
+	}
+	return false
+}
+
+func isShellOrScriptTarget(target string) bool {
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(target, `\`, `/`)))
+	ext := strings.ToLower(filepath.Ext(base))
+	if _, badExt := blockedScriptExts[ext]; badExt {
+		return true
+	}
+	stem := strings.TrimSuffix(base, ".exe")
+	stem = strings.TrimSuffix(stem, ".com")
+	_, blocked := blockedLaunchInterpreters[stem]
+	return blocked
 }
 
 func registerResources(srv *mcp.Server, deps tools.Dependencies) {
@@ -155,7 +327,7 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 		Description: "Live JSON list of visible top-level windows on the host desktop.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if err := deps.Policy.CheckTool("resource:open_windows", true); err != nil {
+		if err := deps.Policy.CheckResource("resource:open_windows", "window_list", true); err != nil {
 			return nil, err
 		}
 		wins, err := deps.Platform.ListWindows(ctx, "")

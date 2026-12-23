@@ -44,9 +44,12 @@ type persistedState struct {
 
 // Store persists OAuth clients and hashed tokens (DPAPI-encrypted on Windows).
 type Store struct {
-	mu       sync.RWMutex
-	filePath string
-	state    persistedState
+	mu          sync.Mutex
+	filePath    string
+	state       persistedState
+	lastInfo    os.FileInfo
+	lastModTime time.Time
+	lastSize    int64
 }
 
 // NewStore opens or creates the encrypted OAuth state store at filePath.
@@ -63,41 +66,103 @@ func NewStore(filePath string) (*Store, error) {
 	if filePath == "" {
 		return s, nil
 	}
-	data, err := os.ReadFile(filePath)
+	if err := s.loadFromDiskLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) loadFromDiskLocked() error {
+	if s.filePath == "" {
+		return nil
+	}
+	info, statErr := os.Stat(s.filePath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			s.state = persistedState{
+				Clients:       make(map[string]*Client),
+				AccessTokens:  make(map[string]*TokenRecord),
+				RefreshTokens: make(map[string]*TokenRecord),
+			}
+			s.lastInfo = nil
+			s.lastModTime = time.Time{}
+			s.lastSize = 0
+			return nil
+		}
+		return fmt.Errorf("stat oauth state %q: %w", s.filePath, statErr)
+	}
+	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return s, nil
+			return nil
 		}
-		return nil, fmt.Errorf("read oauth state %q: %w", filePath, err)
+		return fmt.Errorf("read oauth state %q: %w", s.filePath, err)
 	}
 	if len(data) == 0 {
-		return s, nil
+		s.state = persistedState{
+			Clients:       make(map[string]*Client),
+			AccessTokens:  make(map[string]*TokenRecord),
+			RefreshTokens: make(map[string]*TokenRecord),
+		}
+		s.recordStatLocked(info)
+		return nil
 	}
 	plain, err := unprotectData(data)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt oauth state: %w", err)
+		return fmt.Errorf("decrypt oauth state: %w", err)
 	}
-	if err := json.Unmarshal(plain, &s.state); err != nil {
-		return nil, fmt.Errorf("decode oauth state: %w", err)
+	var loaded persistedState
+	if err := json.Unmarshal(plain, &loaded); err != nil {
+		return fmt.Errorf("decode oauth state: %w", err)
 	}
-	if s.state.Clients == nil {
-		s.state.Clients = make(map[string]*Client)
+	if loaded.Clients == nil {
+		loaded.Clients = make(map[string]*Client)
 	}
-	if s.state.AccessTokens == nil {
-		s.state.AccessTokens = make(map[string]*TokenRecord)
+	if loaded.AccessTokens == nil {
+		loaded.AccessTokens = make(map[string]*TokenRecord)
 	}
-	if s.state.RefreshTokens == nil {
-		s.state.RefreshTokens = make(map[string]*TokenRecord)
+	if loaded.RefreshTokens == nil {
+		loaded.RefreshTokens = make(map[string]*TokenRecord)
 	}
+	s.state = loaded
 	s.pruneExpiredLocked()
-	return s, nil
+	s.recordStatLocked(info)
+	return nil
+}
+
+func (s *Store) recordStatLocked(info os.FileInfo) {
+	if info == nil {
+		return
+	}
+	s.lastInfo = info
+	s.lastModTime = info.ModTime()
+	s.lastSize = info.Size()
+}
+
+// syncFromDiskLocked reloads oauth_state.dat whenever an external process (such as
+// `harmony-mcp revoke`) atomically replaced or removed the file on disk.
+func (s *Store) syncFromDiskLocked() {
+	if s.filePath == "" {
+		return
+	}
+	info, err := os.Stat(s.filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && s.lastInfo != nil {
+			_ = s.loadFromDiskLocked()
+		}
+		return
+	}
+	if s.lastInfo == nil || !os.SameFile(info, s.lastInfo) || !info.ModTime().Equal(s.lastModTime) || info.Size() != s.lastSize {
+		_ = s.loadFromDiskLocked()
+	}
 }
 
 func (s *Store) saveLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
 	plain, err := json.Marshal(s.state)
@@ -108,11 +173,39 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, enc, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".oauth_state-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.filePath)
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmpFile.Write(enc); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, s.filePath); err != nil {
+		cleanup()
+		return err
+	}
+	if info, err := os.Stat(s.filePath); err == nil {
+		s.recordStatLocked(info)
+	}
+	return nil
 }
 
 func (s *Store) pruneExpiredLocked() {
@@ -132,14 +225,29 @@ func (s *Store) pruneExpiredLocked() {
 func (s *Store) PutClient(c *Client) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	cp := *c
 	s.state.Clients[c.ClientID] = &cp
 	return s.saveLocked()
 }
 
+func (s *Store) CountClientsBySource(source string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
+	n := 0
+	for _, c := range s.state.Clients {
+		if c.Source == source {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Store) GetClient(clientID string) (*Client, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	c, ok := s.state.Clients[clientID]
 	if !ok {
 		return nil, false
@@ -149,8 +257,9 @@ func (s *Store) GetClient(clientID string) (*Client, bool) {
 }
 
 func (s *Store) ListClients() []*Client {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	out := make([]*Client, 0, len(s.state.Clients))
 	for _, c := range s.state.Clients {
 		cp := *c
@@ -162,6 +271,7 @@ func (s *Store) ListClients() []*Client {
 func (s *Store) PutTokens(access, refresh *TokenRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	s.pruneExpiredLocked()
 	if access != nil {
 		cp := *access
@@ -176,8 +286,9 @@ func (s *Store) PutTokens(access, refresh *TokenRecord) error {
 
 func (s *Store) GetAccessToken(rawToken string) (*TokenRecord, bool) {
 	h := hashSecret(rawToken)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	rec, ok := s.state.AccessTokens[h]
 	if !ok {
 		return nil, false
@@ -190,6 +301,7 @@ func (s *Store) ConsumeRefreshToken(rawToken string) (*TokenRecord, bool) {
 	h := hashSecret(rawToken)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	rec, ok := s.state.RefreshTokens[h]
 	if !ok {
 		return nil, false
@@ -204,6 +316,7 @@ func (s *Store) RevokeToken(rawToken string) error {
 	h := hashSecret(rawToken)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	delete(s.state.AccessTokens, h)
 	delete(s.state.RefreshTokens, h)
 	return s.saveLocked()
@@ -213,6 +326,7 @@ func (s *Store) RevokeToken(rawToken string) error {
 func (s *Store) RevokeAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	s.state.AccessTokens = make(map[string]*TokenRecord)
 	s.state.RefreshTokens = make(map[string]*TokenRecord)
 	for id, c := range s.state.Clients {
@@ -227,6 +341,7 @@ func (s *Store) RevokeAll() error {
 func (s *Store) Stats() (clients, accessTokens, refreshTokens int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
 	s.pruneExpiredLocked()
 	return len(s.state.Clients), len(s.state.AccessTokens), len(s.state.RefreshTokens)
 }

@@ -202,6 +202,7 @@ func cmdStart(args []string) error {
 
 	plat := platform.New()
 	defer plat.Close()
+	defer plat.Close()
 	if !cfg.Server.Headless {
 		_ = plat.InitDPI()
 		plat.SetSmoothMouse(cfg.UI.SmoothMouseActive())
@@ -227,6 +228,7 @@ func cmdStart(args []string) error {
 
 	events := server.NewEventBroker()
 	tracker := tools.NewExecutionTracker()
+	defer tracker.Close()
 	tracker.SetOnCountChange(func(count int) {
 		events.PublishActiveJobs(count)
 	})
@@ -250,7 +252,7 @@ func cmdStart(args []string) error {
 	mode := strings.ToLower(strings.TrimSpace(*transport))
 
 	var hubMgr *hub.Manager
-	if cfg.Hub.Enabled && len(cfg.Hub.Servers) > 0 {
+	if cfg.Hub.IsEnabled() && len(cfg.Hub.Servers) > 0 {
 		hubMgr = hub.NewManager(hub.Options{
 			Config:     cfg.Hub,
 			Policy:     pol,
@@ -364,12 +366,27 @@ func cmdStart(args []string) error {
 	}
 
 	// Start tunnel BEFORE building handler options if needed so TailscaleURL is known for QR/mDNS.
-	var activeTunnel tunnel.Tunnel
+	// When --lan/--tls HTTPS is also enabled, open a dedicated loopback plain-HTTP listener for the
+	// tunnel so TLS LAN access and plain-HTTP tunnel forwarding work cleanly side by side.
+	var (
+		activeTunnel tunnel.Tunnel
+		tunnelLn     net.Listener
+	)
 	if cfg.Tunnel.Provider != "none" {
+		tunnelPort := listenPort
 		if cfg.Server.LAN || cfg.Server.TLS {
-			fmt.Println("Note: --lan/--tls HTTPS and --tunnel cannot share the same TLS listener; using HTTP tunnel target on 127.0.0.1.")
+			tLn, tLnErr := net.Listen("tcp", "127.0.0.1:0")
+			if tLnErr != nil {
+				_ = ln.Close()
+				return fmt.Errorf("listen for tunnel loopback HTTP target: %w", tLnErr)
+			}
+			tunnelLn = tLn
+			if tcpAddr, ok := tunnelLn.Addr().(*net.TCPAddr); ok {
+				tunnelPort = tcpAddr.Port
+			}
+			fmt.Printf("Using dedicated loopback HTTP listener 127.0.0.1:%d for --tunnel alongside LAN TLS on :%d.\n", tunnelPort, listenPort)
 		}
-		localTarget := fmt.Sprintf("127.0.0.1:%d", listenPort)
+		localTarget := fmt.Sprintf("127.0.0.1:%d", tunnelPort)
 		fmt.Printf("Starting %s tunnel to %s...\n", cfg.Tunnel.Provider, localTarget)
 		t, tErr := tunnel.Start(ctx, tunnel.Options{
 			Provider:    cfg.Tunnel.Provider,
@@ -377,6 +394,9 @@ func cmdStart(args []string) error {
 			NgrokDomain: cfg.Tunnel.NgrokDomain,
 		})
 		if tErr != nil {
+			if tunnelLn != nil {
+				_ = tunnelLn.Close()
+			}
 			_ = ln.Close()
 			return tErr
 		}
@@ -427,12 +447,19 @@ func cmdStart(args []string) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
+	if tunnelLn != nil {
+		go func() {
+			if err := httpSrv.Serve(tunnelLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
 
 	var trayIcon tray.Tray
 	pol.SetOnPauseChange(func(paused bool) {
@@ -618,6 +645,7 @@ func cmdDoctor(args []string) error {
 	fmt.Println("────────────────────────────────────────")
 
 	plat := platform.New()
+	defer plat.Close()
 	if err := plat.InitDPI(); err != nil {
 		fmt.Printf("[WARN] DPI awareness: %v\n", err)
 	} else {

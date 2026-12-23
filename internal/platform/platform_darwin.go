@@ -92,7 +92,6 @@ const jxaListDisplaysScript = `
 ObjC.import('AppKit');
 function run(argv) {
   var screens = $.NSScreen.screens;
-  var main = $.NSScreen.mainScreen;
   var out = [];
   for (var i = 0; i < screens.count; i++) {
     var s = screens.objectAtIndex(i);
@@ -101,7 +100,7 @@ function run(argv) {
     out.push({
       index: i,
       name: 'Display ' + (i + 1),
-      primary: (i === 0) || (main && s.isEqual(main)),
+      primary: (i === 0),
       x: Math.round(f.origin.x),
       y: Math.round(f.origin.y),
       width: Math.round(f.size.width),
@@ -123,8 +122,26 @@ func (b *darwinBackend) ListDisplays(ctx context.Context) ([]DisplayInfo, error)
 }
 
 // CaptureScreen captures a display, window, or region using macOS `screencapture`
-// and runs the shared post-capture pipeline (WebP/PNG/JPEG, dHash, SoM).
+// and runs the shared post-capture pipeline (WebP/PNG/JPEG, dHash, SoM),
+// accounting for secondary display origins and Retina backingScaleFactor.
 func (b *darwinBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOptions) (*ScreenCaptureResult, error) {
+	originX, originY := 0, 0
+	logicalW, logicalH := 0, 0
+
+	if opts.RegionW > 0 && opts.RegionH > 0 {
+		originX, originY = opts.RegionX, opts.RegionY
+		logicalW, logicalH = opts.RegionW, opts.RegionH
+	} else if opts.WindowHandle == 0 && opts.DisplayIndex >= 0 {
+		if displays, dErr := b.ListDisplays(ctx); dErr == nil && len(displays) > 0 {
+			if opts.DisplayIndex >= len(displays) {
+				return nil, fmt.Errorf("display_index %d out of range (found %d displays)", opts.DisplayIndex, len(displays))
+			}
+			d := displays[opts.DisplayIndex]
+			originX, originY = d.X, d.Y
+			logicalW, logicalH = d.Width, d.Height
+		}
+	}
+
 	tmpFile, err := os.CreateTemp("", "harmony-mac-cap-*.png")
 	if err != nil {
 		return nil, err
@@ -145,11 +162,28 @@ func (b *darwinBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOpt
 	if err != nil {
 		return nil, err
 	}
-	originX, originY := 0, 0
-	if opts.RegionW > 0 && opts.RegionH > 0 {
-		originX, originY = opts.RegionX, opts.RegionY
+
+	origSoM := opts.SoMElements
+	procOpts := opts
+	procOriginX, procOriginY := originX, originY
+	scaledRetina := false
+	if logicalW > 0 && logicalH > 0 {
+		scaledElems, pOX, pOY, sx, sy := scaleDarwinSoMForRetina(origSoM, originX, originY, logicalW, logicalH, rgba.Bounds().Dx(), rgba.Bounds().Dy())
+		if sx >= 1.2 || sy >= 1.2 {
+			scaledRetina = true
+			procOpts.SoMElements = scaledElems
+			procOriginX, procOriginY = pOX, pOY
+		}
 	}
-	return ProcessCapturedFrame(rgba, originX, originY, opts)
+
+	res, err := ProcessCapturedFrame(rgba, procOriginX, procOriginY, procOpts)
+	if err != nil {
+		return nil, err
+	}
+	if scaledRetina {
+		restoreDarwinLogicalResult(res, originX, originY, logicalW, logicalH, origSoM)
+	}
+	return res, nil
 }
 
 const jxaMouseActionScript = `
@@ -267,8 +301,19 @@ func (b *darwinBackend) MouseAction(ctx context.Context, req MouseActionRequest)
 }
 
 const jxaKeyboardActionScript = `
+ObjC.import('CoreGraphics');
 function run(argv) {
   var mode = argv[0];
+  if (mode === 'cg_key_down' || mode === 'cg_key_up') {
+    var keyCode = parseInt(argv[1], 10);
+    var isDown = (mode === 'cg_key_down');
+    var ev = $.CGEventCreateKeyboardEvent(null, keyCode, isDown);
+    if (!ev) {
+      throw new Error('CGEventCreateKeyboardEvent failed for keyCode ' + keyCode);
+    }
+    $.CGEventPost($.kCGHIDEventTap, ev);
+    return 'ok';
+  }
   var se = Application('System Events');
   if (mode === 'type_text') {
     se.keystroke(argv[1] || '');
@@ -291,7 +336,7 @@ function run(argv) {
 }
 `
 
-// KeyboardAction sends text, single keys, or key combos via JXA System Events with strict argv passing.
+// KeyboardAction sends text, single keys, key hold/release via CoreGraphics CGEvent, or key combos via JXA.
 func (b *darwinBackend) KeyboardAction(ctx context.Context, req KeyboardActionRequest) error {
 	act := strings.ToLower(strings.TrimSpace(req.Action))
 	switch act {
@@ -301,7 +346,18 @@ func (b *darwinBackend) KeyboardAction(ctx context.Context, req KeyboardActionRe
 		}
 		_, err := runJXA(ctx, 12*time.Second, jxaKeyboardActionScript, "type_text", req.Text, "", "")
 		return err
-	case "key_press", "key_down", "key_up":
+	case "key_down", "key_up":
+		code, ok := mapDarwinKeyCode(req.Key)
+		if !ok {
+			return fmt.Errorf("unknown macOS key %q for %s", req.Key, act)
+		}
+		mode := "cg_key_down"
+		if act == "key_up" {
+			mode = "cg_key_up"
+		}
+		_, err := runJXA(ctx, 8*time.Second, jxaKeyboardActionScript, mode, strconv.Itoa(code), "", "")
+		return err
+	case "key_press":
 		if code, ok := mapDarwinKeyCode(req.Key); ok {
 			_, err := runJXA(ctx, 8*time.Second, jxaKeyboardActionScript, "key_code", strconv.Itoa(code), "", "")
 			return err
@@ -404,6 +460,8 @@ function run(argv) {
   var y = parseInt(argv[3] || '0', 10);
   var w = parseInt(argv[4] || '0', 10);
   var h = parseInt(argv[5] || '0', 10);
+  var winIdx = parseInt(argv[6] || '0', 10);
+  var expectedTitle = argv[7] || '';
 
   var se = Application('System Events');
   var procs = se.applicationProcesses.whose({ unixId: pid })();
@@ -411,24 +469,48 @@ function run(argv) {
     throw new Error('process not found for pid ' + pid);
   }
   var p = procs[0];
-  if (action === 'focus') {
-    p.frontmost = true;
-    return 'ok';
-  }
   var wins = p.windows();
   if (!wins || wins.length === 0) {
+    if (action === 'focus') {
+      p.frontmost = true;
+      return 'ok';
+    }
     throw new Error('no windows found for pid ' + pid);
   }
-  var win = wins[0];
+  if (winIdx < 0 || winIdx >= wins.length) {
+    winIdx = 0;
+  }
+  var win = wins[winIdx];
+  if (expectedTitle) {
+    try {
+      if (String(win.name() || '') !== expectedTitle) {
+        for (var k = 0; k < wins.length; k++) {
+          try {
+            if (String(wins[k].name() || '') === expectedTitle) {
+              win = wins[k];
+              break;
+            }
+          } catch (e) {}
+        }
+      }
+    } catch (e) {}
+  }
+  if (action === 'focus') {
+    p.frontmost = true;
+    try { win.actions.byName('AXRaise').perform(); } catch (e) {}
+    return 'ok';
+  }
   if (action === 'move_resize') {
     win.position = [x, y];
     win.size = [w, h];
     p.frontmost = true;
+    try { win.actions.byName('AXRaise').perform(); } catch (e) {}
   } else if (action === 'minimize') {
     try { win.attributes.byName('AXMinimized').value = true; } catch (e) {}
   } else if (action === 'restore') {
     try { win.attributes.byName('AXMinimized').value = false; } catch (e) {}
     p.frontmost = true;
+    try { win.actions.byName('AXRaise').perform(); } catch (e) {}
   } else if (action === 'maximize') {
     try { win.attributes.byName('AXFullScreen').value = true; } catch (e) {}
     p.frontmost = true;
@@ -442,7 +524,7 @@ function run(argv) {
 }
 `
 
-// ManageWindow manages a macOS window via JXA System Events.
+// ManageWindow manages a macOS window via JXA System Events, targeting the exact window index.
 func (b *darwinBackend) ManageWindow(ctx context.Context, req WindowManageRequest) (*WindowInfo, error) {
 	wins, err := b.ListWindows(ctx, "")
 	if err != nil {
@@ -469,6 +551,7 @@ func (b *darwinBackend) ManageWindow(ctx context.Context, req WindowManageReques
 	if act == "move_resize" && (req.Width <= 0 || req.Height <= 0) {
 		return nil, errors.New("width and height must be > 0 for move_resize")
 	}
+	winIdx := darwinWindowIndexFromHandle(target.Handle)
 	if _, err := runJXA(ctx, 8*time.Second, jxaManageWindowScript,
 		strconv.FormatUint(uint64(target.PID), 10),
 		act,
@@ -476,6 +559,8 @@ func (b *darwinBackend) ManageWindow(ctx context.Context, req WindowManageReques
 		strconv.Itoa(req.Y),
 		strconv.Itoa(req.Width),
 		strconv.Itoa(req.Height),
+		strconv.Itoa(winIdx),
+		target.Title,
 	); err != nil {
 		return nil, err
 	}
@@ -493,6 +578,7 @@ function run(argv) {
       if (s) excluded[s] = true;
     });
   }
+  var winIdx = parseInt(argv[3] || '0', 10);
 
   var se = Application('System Events');
   var proc = null;
@@ -516,7 +602,10 @@ function run(argv) {
   if (!wins || wins.length === 0) {
     return JSON.stringify({ title: pName, process: pName, elements: [] });
   }
-  var win = wins[0];
+  if (winIdx < 0 || winIdx >= wins.length) {
+    winIdx = 0;
+  }
+  var win = wins[winIdx];
   var title = pName;
   try { title = String(win.name() || pName); } catch (e) {}
 
@@ -549,7 +638,8 @@ function run(argv) {
 }
 `
 
-// InspectUI inspects the macOS accessibility tree via JXA System Events while honoring ExcludeProcesses.
+// InspectUI inspects the macOS accessibility tree via JXA System Events while honoring ExcludeProcesses
+// and the exact selected window index encoded in WindowHandle.
 func (b *darwinBackend) InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error) {
 	maxElems := opts.MaxElements
 	if maxElems <= 0 {
@@ -560,8 +650,10 @@ func (b *darwinBackend) InspectUI(ctx context.Context, opts UIInspectOptions) ([
 	}
 
 	var targetPID uint32
+	winIdx := 0
 	if opts.WindowHandle != 0 {
 		targetPID = uint32(opts.WindowHandle / 1000)
+		winIdx = darwinWindowIndexFromHandle(opts.WindowHandle)
 	}
 	excludeSet := buildExcludedProcessSet(opts.ExcludeProcesses)
 	exclNames := sortedExcludedNames(excludeSet)
@@ -570,6 +662,7 @@ func (b *darwinBackend) InspectUI(ctx context.Context, opts UIInspectOptions) ([
 		strconv.FormatUint(uint64(targetPID), 10),
 		strconv.Itoa(maxElems),
 		strings.Join(exclNames, ","),
+		strconv.Itoa(winIdx),
 	)
 	if err != nil {
 		return nil, "", err
@@ -601,13 +694,13 @@ func (b *darwinBackend) LaunchApp(ctx context.Context, target, args, workingDir 
 	}
 	cmdArgs := []string{}
 	if strings.Contains(target, "://") || strings.Contains(target, "/") {
-		cmdArgs = append(cmdArgs, target)
+		cmdArgs = append(cmdArgs, "--", target)
 	} else {
 		cmdArgs = append(cmdArgs, "-a", target)
 	}
 	if strings.TrimSpace(args) != "" {
 		cmdArgs = append(cmdArgs, "--args")
-		cmdArgs = append(cmdArgs, strings.Fields(args)...)
+		cmdArgs = append(cmdArgs, splitCommandArgs(args)...)
 	}
 	cmd := exec.CommandContext(ctx, "open", cmdArgs...)
 	if strings.TrimSpace(workingDir) != "" {

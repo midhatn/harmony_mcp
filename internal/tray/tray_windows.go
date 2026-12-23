@@ -50,6 +50,7 @@ var (
 )
 
 const (
+	wmNull          = 0x0000
 	wmDestroy       = 0x0002
 	wmCommand       = 0x0111
 	wmTimer         = 0x0113
@@ -160,19 +161,29 @@ type notifyIconDataW struct {
 }
 
 var (
-	activeTrayMu sync.RWMutex
-	activeTray   *winTray
+	activeTrayMu    sync.RWMutex
+	activeTray      *winTray
+	trayWndProcOnce sync.Once
+	trayWndProcPtr  uintptr
 )
 
+func getTrayWndProc() uintptr {
+	trayWndProcOnce.Do(func() {
+		trayWndProcPtr = syscall.NewCallback(trayWndProc)
+	})
+	return trayWndProcPtr
+}
+
 type winTray struct {
-	cb         Callbacks
-	hwnd       uintptr
-	iconActive uintptr
-	iconPaused uintptr
-	lastPaused bool
-	readyCh    chan struct{}
-	doneCh     chan struct{}
-	once       sync.Once
+	cb          Callbacks
+	hwnd        uintptr
+	iconActive  uintptr
+	iconPaused  uintptr
+	lastPaused  bool
+	iconDeleted bool
+	readyCh     chan struct{}
+	doneCh      chan struct{}
+	once        sync.Once
 }
 
 // New starts the native Windows notification-area tray icon on a dedicated UI thread.
@@ -217,7 +228,7 @@ func (t *winTray) runLoop() {
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := windows.UTF16PtrFromString("HarmonyMCPTrayWindow")
-	wndProc := syscall.NewCallback(trayWndProc)
+	wndProc := getTrayWndProc()
 
 	wc := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
@@ -265,18 +276,28 @@ func (t *winTray) runLoop() {
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
-	// Clean up tray icon and GDI icon handles.
-	var nid notifyIconDataW
-	nid.Size = uint32(unsafe.Sizeof(nid))
-	nid.Hwnd = t.hwnd
-	nid.ID = 1
-	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	// Clean up tray icon (if not already deleted prior to DestroyWindow) and GDI icon handles.
+	if !t.iconDeleted && t.hwnd != 0 {
+		t.deleteNotifyIcon(t.hwnd)
+	}
 	if t.iconActive != 0 {
 		procDestroyIcon.Call(t.iconActive)
 	}
 	if t.iconPaused != 0 {
 		procDestroyIcon.Call(t.iconPaused)
 	}
+}
+
+func (t *winTray) deleteNotifyIcon(hwnd uintptr) {
+	if t.iconDeleted || hwnd == 0 {
+		return
+	}
+	var nid notifyIconDataW
+	nid.Size = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = hwnd
+	nid.ID = 1
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	t.iconDeleted = true
 }
 
 func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -318,6 +339,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	case wmAppQuit:
 		procKillTimer.Call(hwnd, syncTimerID)
+		// Remove the tray icon BEFORE DestroyWindow while hwnd is still valid so no ghost icon remains.
+		if t != nil {
+			t.deleteNotifyIcon(hwnd)
+		}
 		procDestroyWindow.Call(hwnd)
 		procPostQuitMessage.Call(0)
 		return 0
@@ -395,6 +420,8 @@ func (t *winTray) showContextMenu() {
 		t.hwnd,
 		0,
 	)
+	// Required by Win32 (MSDN Q135788) so the task-switch / popup menu closes cleanly.
+	procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
 
 	switch cmd {
 	case cmdPauseToggle:

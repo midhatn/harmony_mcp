@@ -12,12 +12,15 @@ import (
 	"html/template"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -26,7 +29,10 @@ import (
 )
 
 const (
-	DefaultScope = "pc:control"
+	DefaultScope    = "pc:control"
+	maxPendingAuths = 64
+	maxDCRClients   = 128
+	dcrRatePerMin   = 20
 )
 
 type pendingAuth struct {
@@ -79,6 +85,9 @@ type Server struct {
 	codes           map[string]*authCode
 	pairFailedTries int
 	pairLockedUntil time.Time
+	dcrTokens       float64
+	dcrLastRef      time.Time
+	customCIMDHTTP  bool
 }
 
 // NewServer creates an embedded OAuth 2.1 server ready to serve MCP clients.
@@ -107,22 +116,26 @@ func NewServer(opts Options) (*Server, error) {
 	}
 
 	httpClient := opts.HTTPClient
+	customHTTP := httpClient != nil
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
+		httpClient = newSafeCIMDHTTPClient()
 	}
 
 	s := &Server{
-		cfg:           opts.Config,
-		policyProfile: opts.PolicyProfile,
-		accessTTL:     accessTTL,
-		refreshTTL:    refreshTTL,
-		store:         opts.Store,
-		httpClient:    httpClient,
-		publicURL:     strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
-		pairingSecret: secret,
-		isPassphrase:  isPass,
-		pending:       make(map[string]*pendingAuth),
-		codes:         make(map[string]*authCode),
+		cfg:            opts.Config,
+		policyProfile:  opts.PolicyProfile,
+		accessTTL:      accessTTL,
+		refreshTTL:     refreshTTL,
+		store:          opts.Store,
+		httpClient:     httpClient,
+		publicURL:      strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
+		pairingSecret:  secret,
+		isPassphrase:   isPass,
+		pending:        make(map[string]*pendingAuth),
+		codes:          make(map[string]*authCode),
+		dcrTokens:      dcrRatePerMin,
+		dcrLastRef:     time.Now(),
+		customCIMDHTTP: customHTTP,
 	}
 
 	// Register static client if configured (for clients using manual OAuth fields).
@@ -186,46 +199,58 @@ func (s *Server) Store() *Store {
 }
 
 // BaseURL resolves the canonical external URL for the current request.
+// It uses configured PublicURL when set, otherwise derives scheme/host strictly from
+// r.TLS and r.Host — never trusting spoofable X-Forwarded-Proto or X-Forwarded-Host headers.
 func (s *Server) BaseURL(r *http.Request) string {
 	if u := s.PublicURL(); u != "" {
 		return u
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if r != nil && r.TLS != nil {
 		scheme = "https"
 	}
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
-	}
-	host := r.Host
-	if fwdHost := r.Header.Get("X-Forwarded-Host"); fwdHost != "" {
-		host = strings.TrimSpace(strings.Split(fwdHost, ",")[0])
+	host := ""
+	if r != nil {
+		host = r.Host
 	}
 	return fmt.Sprintf("%s://%s", scheme, host)
 }
 
 // RegisterRoutes mounts all OAuth 2.1 and well-known discovery endpoints on mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	s.RegisterRoutesWithMiddleware(mux, nil)
+}
+
+// RegisterRoutesWithMiddleware mounts all OAuth 2.1 and well-known discovery endpoints on mux,
+// wrapping each route with wrap (e.g. Host allowlist middleware) when non-nil.
+func (s *Server) RegisterRoutesWithMiddleware(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
+	apply := func(h http.Handler) http.Handler {
+		if wrap != nil {
+			return wrap(h)
+		}
+		return h
+	}
+
 	// RFC 9728 Protected Resource Metadata (both root and resource-path suffixed variants).
-	mux.Handle("/.well-known/oauth-protected-resource", withCORS(http.HandlerFunc(s.handleProtectedResourceMetadata)))
-	mux.Handle("/.well-known/oauth-protected-resource/mcp", withCORS(http.HandlerFunc(s.handleProtectedResourceMetadata)))
+	mux.Handle("/.well-known/oauth-protected-resource", apply(s.withCORS(http.HandlerFunc(s.handleProtectedResourceMetadata))))
+	mux.Handle("/.well-known/oauth-protected-resource/mcp", apply(s.withCORS(http.HandlerFunc(s.handleProtectedResourceMetadata))))
 
 	// RFC 8414 Authorization Server Metadata (plus OpenID discovery alias).
-	mux.Handle("/.well-known/oauth-authorization-server", withCORS(http.HandlerFunc(s.handleAuthServerMetadata)))
-	mux.Handle("/.well-known/openid-configuration", withCORS(http.HandlerFunc(s.handleAuthServerMetadata)))
+	mux.Handle("/.well-known/oauth-authorization-server", apply(s.withCORS(http.HandlerFunc(s.handleAuthServerMetadata))))
+	mux.Handle("/.well-known/openid-configuration", apply(s.withCORS(http.HandlerFunc(s.handleAuthServerMetadata))))
 
 	// OAuth 2.1 endpoints.
-	mux.Handle("/oauth/register", withCORS(http.HandlerFunc(s.handleRegister)))
-	mux.Handle("/oauth/authorize", http.HandlerFunc(s.handleAuthorize))
-	mux.Handle("/oauth/token", withCORS(http.HandlerFunc(s.handleToken)))
-	mux.Handle("/oauth/revoke", withCORS(http.HandlerFunc(s.handleRevoke)))
+	mux.Handle("/oauth/register", apply(s.withCORS(http.HandlerFunc(s.handleRegister))))
+	mux.Handle("/oauth/authorize", apply(http.HandlerFunc(s.handleAuthorize)))
+	mux.Handle("/oauth/token", apply(s.withCORS(http.HandlerFunc(s.handleToken))))
+	mux.Handle("/oauth/revoke", apply(s.withCORS(http.HandlerFunc(s.handleRevoke))))
 	// Direct single-use Pairing PIN -> OAuth 2.1 token exchange (for QR pairing / native Harmony Android).
-	mux.Handle("/oauth/pair", withCORS(http.HandlerFunc(s.handlePair)))
+	mux.Handle("/oauth/pair", apply(s.withCORS(http.HandlerFunc(s.handlePair))))
 }
 
 // RequireBearerMiddleware wraps an MCP HTTP handler with RFC 9728 + OAuth 2.1 bearer verification.
 func (s *Server) RequireBearerMiddleware(next http.Handler) http.Handler {
-	return withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		base := s.BaseURL(r)
 		mw := mcpauth.RequireBearerToken(s.VerifyToken, &mcpauth.RequireBearerTokenOptions{
 			ResourceMetadataURL: base + "/.well-known/oauth-protected-resource",
@@ -332,6 +357,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.allowDCRRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
+		return
+	}
+	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
+		return
+	}
 
 	var req dcrRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
@@ -377,7 +410,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		secretHash = hashSecret(rawSecret)
 	}
 
-	name := strings.TrimSpace(req.ClientName)
+	name := truncateUTF8(strings.TrimSpace(req.ClientName), 64)
 	if name == "" {
 		name = "MCP Client"
 	}
@@ -490,6 +523,11 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.prunePendingLocked()
+	if len(s.pending) >= maxPendingAuths {
+		s.mu.Unlock()
+		http.Error(w, "too many pending authorization requests; retry shortly", http.StatusTooManyRequests)
+		return
+	}
 	s.pending[nonce] = pa
 	s.mu.Unlock()
 
@@ -520,22 +558,54 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce shared global pairing lockout across BOTH /oauth/authorize and /oauth/pair.
+	if time.Now().Before(s.pairLockedUntil) {
+		s.mu.Unlock()
+		http.Error(w, "too many invalid pairing PIN attempts; temporarily locked", http.StatusTooManyRequests)
+		return
+	}
+
 	expected := normalizePIN(s.pairingSecret, s.isPassphrase)
 	provided := normalizePIN(pinInput, s.isPassphrase)
 	match := len(expected) > 0 && subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
 	if !match {
 		pa.FailedTries++
-		if pa.FailedTries >= 5 {
+		s.pairFailedTries++
+		globalLocked := false
+		if s.pairFailedTries >= 5 {
+			s.pairLockedUntil = time.Now().Add(30 * time.Second)
+			s.pairFailedTries = 0
+			globalLocked = true
+			if !s.isPassphrase {
+				if nextPIN, err := generatePairingPIN(); err == nil {
+					s.pairingSecret = nextPIN
+				}
+			}
+		}
+		if globalLocked || pa.FailedTries >= 5 {
 			delete(s.pending, nonce)
 			s.mu.Unlock()
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 			redirectWithError(w, r, pa.RedirectURI, pa.State, s.BaseURL(r), "access_denied", "too many invalid pairing PIN attempts")
 			return
 		}
+		remaining := 5 - s.pairFailedTries
+		if nonceRem := 5 - pa.FailedTries; nonceRem < remaining {
+			remaining = nonceRem
+		}
 		s.mu.Unlock()
-		time.Sleep(500 * time.Millisecond)
-		s.renderConsentPage(w, pa, fmt.Sprintf("Invalid Pairing PIN / Passphrase (%d attempts left).", 5-pa.FailedTries))
+		time.Sleep(250 * time.Millisecond)
+		s.renderConsentPage(w, pa, fmt.Sprintf("Invalid Pairing PIN / Passphrase (%d attempts left).", remaining))
 		return
+	}
+
+	// Single-use guarantee: reset lockout counters and immediately rotate random Pairing PIN.
+	s.pairFailedTries = 0
+	s.pairLockedUntil = time.Time{}
+	if !s.isPassphrase {
+		if nextPIN, err := generatePairingPIN(); err == nil {
+			s.pairingSecret = nextPIN
+		}
 	}
 
 	delete(s.pending, nonce)
@@ -598,6 +668,14 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.allowDCRRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
+		return
+	}
+	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 
@@ -652,12 +730,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	clientName := strings.TrimSpace(req.ClientName)
+	clientName := truncateUTF8(strings.TrimSpace(req.ClientName), 64)
 	if clientName == "" {
 		clientName = "Harmony Android"
-	}
-	if len(clientName) > 64 {
-		clientName = clientName[:64]
 	}
 
 	cidRand, err := randomToken(16)
@@ -687,6 +762,14 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.allowDCRRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
+		return
+	}
+	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -870,6 +953,14 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.allowDCRRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
+		return
+	}
+	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
+		return
+	}
 	params, err := parseTokenParams(r)
 	if err == nil {
 		if tok := strings.TrimSpace(params.Get("token")); tok != "" {
@@ -895,18 +986,24 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.Path == "" || u.Path == "/" {
 		return nil, errors.New("invalid CIMD client_id URL")
 	}
+	if !s.customCIMDHTTP {
+		if err := validateCIMDHost(u.Hostname()); err != nil {
+			return nil, errors.New("CIMD client_id host is not permitted")
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid CIMD client_id URL")
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch CIMD metadata: %w", err)
+		// Return a generic error without leaking raw internal dial errors or port states.
+		return nil, errors.New("failed to fetch CIMD metadata")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("CIMD metadata returned HTTP %d", resp.StatusCode)
+		return nil, errors.New("CIMD metadata fetch rejected")
 	}
 	var doc struct {
 		ClientID                string   `json:"client_id"`
@@ -915,7 +1012,7 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&doc); err != nil {
-		return nil, fmt.Errorf("decode CIMD metadata: %w", err)
+		return nil, errors.New("invalid CIMD metadata JSON")
 	}
 	if doc.ClientID != clientURL {
 		return nil, errors.New("CIMD client_id mismatch")
@@ -923,7 +1020,12 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 	if len(doc.RedirectURIs) == 0 {
 		return nil, errors.New("CIMD metadata missing redirect_uris")
 	}
-	name := doc.ClientName
+	for _, ru := range doc.RedirectURIs {
+		if !isValidRedirectURI(ru) {
+			return nil, errors.New("CIMD metadata contains invalid redirect_uri")
+		}
+	}
+	name := truncateUTF8(strings.TrimSpace(doc.ClientName), 64)
 	if name == "" {
 		name = u.Host
 	}
@@ -937,6 +1039,137 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 	}
 	_ = s.store.PutClient(c)
 	return c, nil
+}
+
+var (
+	_, cimdCGNAT, _       = net.ParseCIDR("100.64.0.0/10")
+	_, cimdZeroNet, _     = net.ParseCIDR("0.0.0.0/8")
+	_, cimdBenchNet, _    = net.ParseCIDR("198.18.0.0/15")
+	_, cimdIETFProto, _   = net.ParseCIDR("192.0.0.0/24")
+	_, cimdIPv6Discard, _ = net.ParseCIDR("100::/64")
+)
+
+func isPublicSafeIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if !ip.IsGlobalUnicast() ||
+		ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() {
+		return false
+	}
+	if ip.To4() != nil {
+		if cimdCGNAT.Contains(ip) || cimdZeroNet.Contains(ip) || cimdBenchNet.Contains(ip) || cimdIETFProto.Contains(ip) {
+			return false
+		}
+	} else {
+		if cimdIPv6Discard.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateCIMDHost(host string) error {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return errors.New("disallowed host")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if !isPublicSafeIP(ip) {
+			return errors.New("disallowed IP address")
+		}
+	}
+	return nil
+}
+
+func newSafeCIMDHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   4 * time.Second,
+		KeepAlive: 15 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return errors.New("invalid dial address")
+			}
+			ip := net.ParseIP(strings.Trim(host, "[]"))
+			if !isPublicSafeIP(ip) {
+				return errors.New("blocked non-public destination IP")
+			}
+			return nil
+		},
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateCIMDHost(host); err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, errors.New("DNS resolution failed")
+			}
+			for _, ipAddr := range ips {
+				if !isPublicSafeIP(ipAddr.IP) {
+					return nil, errors.New("blocked non-public resolved IP")
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+		TLSHandshakeTimeout: 4 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.Scheme != "https" {
+				return errors.New("cross-scheme redirect blocked")
+			}
+			return validateCIMDHost(req.URL.Hostname())
+		},
+	}
+}
+
+func (s *Server) allowDCRRate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	elapsed := now.Sub(s.dcrLastRef).Seconds()
+	s.dcrLastRef = now
+	s.dcrTokens += elapsed * (float64(dcrRatePerMin) / 60.0)
+	if s.dcrTokens > dcrRatePerMin {
+		s.dcrTokens = dcrRatePerMin
+	}
+	if s.dcrTokens < 1.0 {
+		return false
+	}
+	s.dcrTokens -= 1.0
+	return true
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (s *Server) isRedirectAllowed(c *Client, redirectURI string) bool {
@@ -1292,16 +1525,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
-		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			allowedOrigin := originFromURL(s.BaseURL(r))
+			if allowedOrigin != "" && strings.EqualFold(origin, allowedOrigin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
+				w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
+			}
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func originFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }

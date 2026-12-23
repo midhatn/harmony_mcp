@@ -67,14 +67,42 @@ func newCaptureState() *captureState {
 	}
 }
 
-func (c *captureState) prevHash(targetKey string) (hash, snapID string) {
+func (c *captureState) prevHash(targetKey string, requireSoMSnapshot bool) (hash, snapID string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if e, ok := c.lastHashes[targetKey]; ok {
+		if requireSoMSnapshot {
+			if _, hasSnap := c.snapshots[e.SnapshotID]; !hasSnap {
+				return "", ""
+			}
+		}
 		return e.Hash, e.SnapshotID
 	}
 	return "", ""
 }
+
+func captureTargetKey(displayIdx int, winHandle uint64, regX, regY, regW, regH, zoomSoM int, quadrant string, som bool, maxW, targetTokens int, align32 bool, format string) string {
+	return fmt.Sprintf("d=%d;w=%d;r=%d,%d,%d,%d;z=%d;q=%s;som=%t;mw=%d;tt=%d;a32=%t;fmt=%s",
+		displayIdx, winHandle, regX, regY, regW, regH, zoomSoM,
+		strings.ToLower(strings.TrimSpace(quadrant)),
+		som, maxW, targetTokens, align32, strings.ToLower(strings.TrimSpace(format)))
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if maxRunes <= 0 || len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+const (
+	maxCaptureRegionDim    = 16384
+	maxCaptureRegionPixels = 64 * 1024 * 1024
+)
 
 func (c *captureState) set(targetKey string, r *platform.ScreenCaptureResult) string {
 	c.mu.Lock()
@@ -281,6 +309,14 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 			}
 		}
 
+		if regW < 0 || regH < 0 {
+			return nil, errors.New("region_w and region_h must be >= 0")
+		}
+		if regW > maxCaptureRegionDim || regH > maxCaptureRegionDim || int64(regW)*int64(regH) > maxCaptureRegionPixels {
+			return nil, fmt.Errorf("requested capture region %dx%d exceeds maximum allowed dimensions (%dx%d / %d pixels)",
+				regW, regH, maxCaptureRegionDim, maxCaptureRegionDim, maxCaptureRegionPixels)
+		}
+
 		wantSoM := in.SoM || in.Annotate
 		var somElems []platform.UIElement
 		if wantSoM {
@@ -297,9 +333,9 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 			}
 		}
 
-		targetKey := fmt.Sprintf("d=%d;w=%d;r=%d,%d,%d,%d;z=%d;q=%s",
-			displayIdx, winHandle, regX, regY, regW, regH, in.ZoomSoMID, strings.ToLower(strings.TrimSpace(in.Quadrant)))
-		prevHash, prevSnapID := state.prevHash(targetKey)
+		align32 := in.Align32 || targetTokens > 0
+		targetKey := captureTargetKey(displayIdx, winHandle, regX, regY, regW, regH, in.ZoomSoMID, in.Quadrant, wantSoM, maxWidth, targetTokens, align32, in.Format)
+		prevHash, prevSnapID := state.prevHash(targetKey, wantSoM)
 		diffThresh := 0
 		if in.DiffThreshold != nil {
 			diffThresh = *in.DiffThreshold
@@ -314,7 +350,7 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 			RegionH:         regH,
 			MaxWidth:        maxWidth,
 			TargetTokens:    targetTokens,
-			Align32:         in.Align32 || targetTokens > 0,
+			Align32:         align32,
 			Quality:         in.Quality,
 			Format:          in.Format,
 			SoMElements:     somElems,
@@ -397,9 +433,7 @@ func formatCompactCaptureLegend(res *platform.ScreenCaptureResult) string {
 		if label == "" {
 			label = strings.TrimSpace(item.Element.AutomationID)
 		}
-		if len(label) > 36 {
-			label = label[:33] + "..."
-		}
+		label = truncateRunes(label, 36)
 		fmt.Fprintf(&sb, "[%d] %s %q", item.ID, item.Element.ControlType, label)
 	}
 	return sb.String()
@@ -752,18 +786,20 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					somElems = sanitizeUIElements(elems)
 				}
 			}
+			align32 := in.TargetTokens > 0
 			res, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
 				DisplayIndex: displayIdx,
 				WindowHandle: in.WindowHandle,
 				MaxWidth:     in.MaxWidth,
 				TargetTokens: in.TargetTokens,
-				Align32:      in.TargetTokens > 0,
+				Align32:      align32,
 				Quality:      75,
 				Format:       in.Format,
 				SoMElements:  somElems,
 			})
 			if err == nil {
-				state.set(fmt.Sprintf("d=%d;w=%d", displayIdx, in.WindowHandle), res)
+				batchKey := captureTargetKey(displayIdx, in.WindowHandle, 0, 0, 0, 0, 0, "", in.SoM, in.MaxWidth, in.TargetTokens, align32, in.Format)
+				state.set(batchKey, res)
 				content = append(content, &mcp.ImageContent{
 					Data:     res.JPEG,
 					MIMEType: res.MIMEType,
@@ -856,10 +892,7 @@ func formatCompactUIElements(title string, elems []platform.UIElement) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "window=%q count=%d\n", title, len(elems))
 	for i, el := range elems {
-		name := strings.TrimSpace(el.Name)
-		if len(name) > 64 {
-			name = name[:61] + "..."
-		}
+		name := truncateRunes(strings.TrimSpace(el.Name), 64)
 		if el.AutomationID != "" && !strings.EqualFold(el.AutomationID, name) {
 			fmt.Fprintf(&sb, "#%d %s %q (id=%s) [%d,%d %dx%d]\n",
 				i+1, el.ControlType, name, el.AutomationID, el.CenterX, el.CenterY, el.Width, el.Height)

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -1022,5 +1023,161 @@ func TestHeadlessModeHidesDesktopGUITools(t *testing.T) {
 		if !seen[visible] {
 			t.Fatalf("--headless mode must keep core tool %q", visible)
 		}
+	}
+}
+
+func TestDashboardCSRFProtectionAndRemoteKillSwitchIsolation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	defer pol.Close()
+
+	store, _ := auth.NewStore("")
+	authSrv, _ := auth.NewServer(auth.Options{Config: cfg.Auth, PolicyProfile: cfg.Policy.Profile, Store: store})
+	tracker := tools.NewExecutionTracker()
+	mcpSrv := NewMCPServer(tools.Dependencies{Policy: pol, Platform: platform.New(), Transport: "http", Tracker: tracker})
+	ts := httptest.NewServer(NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, HTTPOptions{Tracker: tracker}))
+	defer ts.Close()
+
+	// 1. Cross-origin simple text/plain CSRF to /api/pause, /api/cancel, /api/revoke must return 403!
+	for _, ep := range []struct {
+		path string
+		body string
+	}{
+		{"/api/pause", `{"paused":true}`},
+		{"/api/cancel", ``},
+		{"/api/revoke", ``},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+ep.path, strings.NewReader(ep.body))
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Content-Type", "text/plain")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("CSRF %s: %v", ep.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-origin CSRF on %s, got %d", ep.path, resp.StatusCode)
+		}
+
+		// Even without Origin header, missing X-Harmony-Dashboard-Token must return 403!
+		reqNoTok, _ := http.NewRequest(http.MethodPost, ts.URL+ep.path, strings.NewReader(ep.body))
+		reqNoTok.Header.Set("Content-Type", "application/json")
+		respNoTok, _ := http.DefaultClient.Do(reqNoTok)
+		respNoTok.Body.Close()
+		if respNoTok.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for missing CSRF token on %s, got %d", ep.path, respNoTok.StatusCode)
+		}
+	}
+	if pol.Paused() {
+		t.Fatalf("cross-origin CSRF mutated paused state")
+	}
+
+	// 2. Legitimate local /ui dashboard extracts embedded CSRF token and can pause/resume!
+	uiResp, err := http.Get(ts.URL + "/ui")
+	if err != nil {
+		t.Fatalf("GET /ui: %v", err)
+	}
+	var uiBuf bytes.Buffer
+	_, _ = uiBuf.ReadFrom(uiResp.Body)
+	uiResp.Body.Close()
+	m := regexp.MustCompile(`name="harmony-csrf" content="([a-f0-9]+)"`).FindStringSubmatch(uiBuf.String())
+	if len(m) < 2 {
+		t.Fatalf("CSRF token meta tag not found in /ui HTML")
+	}
+	csrfTok := m[1]
+
+	pauseReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/pause", strings.NewReader(`{"paused":true}`))
+	pauseReq.Header.Set("Content-Type", "application/json")
+	pauseReq.Header.Set("X-Harmony-Dashboard-Token", csrfTok)
+	pauseReq.Header.Set("Origin", ts.URL)
+	pauseReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	pauseResp, err := http.DefaultClient.Do(pauseReq)
+	if err != nil {
+		t.Fatalf("legit POST /api/pause: %v", err)
+	}
+	pauseResp.Body.Close()
+	if pauseResp.StatusCode != http.StatusOK || !pol.Paused() {
+		t.Fatalf("expected legit dashboard pause to succeed, status=%d paused=%v", pauseResp.StatusCode, pol.Paused())
+	}
+
+	// 3. Remote Bearer client must NOT be allowed to disarm the host Emergency Kill-Switch via /api/v1/control resume!
+	pin, _ := authSrv.PairingSecret()
+	pairBody, _ := json.Marshal(map[string]any{"pin": pin, "client_name": "RemoteClient"})
+	pairResp, err := http.Post(ts.URL+"/oauth/pair", "application/json", bytes.NewReader(pairBody))
+	if err != nil || pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("pair failed: err=%v resp=%+v", err, pairResp)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&tok)
+	pairResp.Body.Close()
+
+	resumeReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/control", strings.NewReader(`{"action":"resume"}`))
+	resumeReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	resumeReq.Header.Set("Content-Type", "application/json")
+	resumeResp, err := http.DefaultClient.Do(resumeReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/control resume: %v", err)
+	}
+	resumeResp.Body.Close()
+	if resumeResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for remote /api/v1/control resume, got %d", resumeResp.StatusCode)
+	}
+	if !pol.Paused() {
+		t.Fatalf("remote client disarmed host Emergency Kill-Switch!")
+	}
+
+	// 4. Readonly profile must reject /api/v1/control pause and cancel_all as well!
+	roCfg := config.DefaultConfig()
+	roCfg.Policy.Profile = config.ProfileReadOnly
+	roCfg.Policy.AuditLogPath = ""
+	roPol, _ := policy.New(roCfg.Policy)
+	defer roPol.Close()
+	roStore, _ := auth.NewStore("")
+	roAuth, _ := auth.NewServer(auth.Options{Config: roCfg.Auth, PolicyProfile: roCfg.Policy.Profile, Store: roStore})
+	roSrv := NewMCPServer(tools.Dependencies{Policy: roPol, Platform: platform.New(), Transport: "http"})
+	roTS := httptest.NewServer(NewHTTPHandlerWithOptions(roSrv, roAuth, roPol, HTTPOptions{}))
+	defer roTS.Close()
+
+	roPIN, _ := roAuth.PairingSecret()
+	roPairBody, _ := json.Marshal(map[string]any{"pin": roPIN, "client_name": "ReadOnlyPhone"})
+	roPairResp, _ := http.Post(roTS.URL+"/oauth/pair", "application/json", bytes.NewReader(roPairBody))
+	var roTok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(roPairResp.Body).Decode(&roTok)
+	roPairResp.Body.Close()
+
+	for _, act := range []string{"pause", "cancel_all", "resume"} {
+		r, _ := http.NewRequest(http.MethodPost, roTS.URL+"/api/v1/control", strings.NewReader(`{"action":"`+act+`"}`))
+		r.Header.Set("Authorization", "Bearer "+roTok.AccessToken)
+		r.Header.Set("Content-Type", "application/json")
+		w, _ := http.DefaultClient.Do(r)
+		w.Body.Close()
+		if w.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for readonly /api/v1/control %s, got %d", act, w.StatusCode)
+		}
+	}
+
+	// 5. EventBroker caps active subscribers to prevent unbounded map growth.
+	broker := NewEventBroker()
+	var unsubs []func()
+	for i := 0; i < maxSSESubscribers; i++ {
+		_, unsub, ok := broker.TrySubscribe()
+		if !ok {
+			t.Fatalf("expected subscribe #%d to succeed", i+1)
+		}
+		unsubs = append(unsubs, unsub)
+	}
+	if _, _, ok := broker.TrySubscribe(); ok {
+		t.Fatalf("expected subscriber #%d to be rejected at cap", maxSSESubscribers+1)
+	}
+	for _, u := range unsubs {
+		u()
 	}
 }

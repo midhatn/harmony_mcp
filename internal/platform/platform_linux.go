@@ -139,10 +139,43 @@ func (b *linuxBackend) ListDisplays(ctx context.Context) ([]DisplayInfo, error) 
 // and processes the frame through the shared vision pipeline (WebP/PNG/JPEG, dHash, SoM).
 func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOptions) (*ScreenCaptureResult, error) {
 	originX, originY := 0, 0
-	if opts.RegionW > 0 && opts.RegionH > 0 {
+	if opts.WindowHandle != 0 && opts.RegionW == 0 && opts.RegionH == 0 {
+		if wins, err := b.ListWindows(ctx, ""); err == nil {
+			for _, w := range wins {
+				if w.Handle == opts.WindowHandle && w.Width > 0 && w.Height > 0 {
+					originX, originY = w.X, w.Y
+					break
+				}
+			}
+		}
+	} else if opts.RegionW > 0 && opts.RegionH > 0 {
 		originX, originY = opts.RegionX, opts.RegionY
+	} else if opts.DisplayIndex == -2 {
+		// Monitor containing the active foreground window (falling back to primary display 0).
+		if displays, err := b.ListDisplays(ctx); err == nil && len(displays) > 0 {
+			chosen := displays[0]
+			if wins, wErr := b.ListWindows(ctx, ""); wErr == nil {
+				for _, w := range wins {
+					if w.Active {
+						cx, cy := w.X+w.Width/2, w.Y+w.Height/2
+						for _, d := range displays {
+							if cx >= d.X && cx < d.X+d.Width && cy >= d.Y && cy < d.Y+d.Height {
+								chosen = d
+								break
+							}
+						}
+						break
+					}
+				}
+			}
+			opts.RegionX, opts.RegionY, opts.RegionW, opts.RegionH = chosen.X, chosen.Y, chosen.Width, chosen.Height
+			originX, originY = chosen.X, chosen.Y
+		}
 	} else if opts.DisplayIndex >= 0 {
-		if displays, err := b.ListDisplays(ctx); err == nil && opts.DisplayIndex < len(displays) {
+		if displays, err := b.ListDisplays(ctx); err == nil && len(displays) > 0 {
+			if opts.DisplayIndex >= len(displays) {
+				return nil, fmt.Errorf("display_index %d out of range (found %d displays)", opts.DisplayIndex, len(displays))
+			}
 			d := displays[opts.DisplayIndex]
 			opts.RegionX, opts.RegionY, opts.RegionW, opts.RegionH = d.X, d.Y, d.Width, d.Height
 			originX, originY = d.X, d.Y
@@ -168,7 +201,7 @@ func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOpti
 
 	// 2. X11: scrot
 	if _, lpErr := exec.LookPath("scrot"); lpErr == nil {
-		rgba, err = captureLinuxScrot(ctx, opts)
+		rgba, err = b.captureLinuxScrot(ctx, opts)
 		if err == nil {
 			return ProcessCapturedFrame(rgba, originX, originY, opts)
 		}
@@ -206,7 +239,7 @@ func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOpti
 	return nil, errors.New("no Linux screenshot tool found (install grim for Wayland, or scrot / imagemagick import for X11)")
 }
 
-func captureLinuxScrot(ctx context.Context, opts ScreenCaptureOptions) (*image.RGBA, error) {
+func (b *linuxBackend) captureLinuxScrot(ctx context.Context, opts ScreenCaptureOptions) (*image.RGBA, error) {
 	tmpFile, err := os.CreateTemp("", "harmony-scrot-*.png")
 	if err != nil {
 		return nil, err
@@ -227,7 +260,16 @@ func captureLinuxScrot(ctx context.Context, opts ScreenCaptureOptions) (*image.R
 	if err != nil {
 		return nil, err
 	}
-	if opts.RegionW > 0 && opts.RegionH > 0 {
+	if opts.WindowHandle != 0 {
+		if wins, wErr := b.ListWindows(ctx, ""); wErr == nil {
+			for _, w := range wins {
+				if w.Handle == opts.WindowHandle && w.Width > 0 && w.Height > 0 {
+					rgba = cropRGBA(rgba, w.X, w.Y, w.Width, w.Height)
+					break
+				}
+			}
+		}
+	} else if opts.RegionW > 0 && opts.RegionH > 0 {
 		rgba = cropRGBA(rgba, opts.RegionX, opts.RegionY, opts.RegionW, opts.RegionH)
 	}
 	return rgba, nil
@@ -515,9 +557,7 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 				return nil, err
 			}
 		} else {
-			if _, err := runLinuxCmd(ctx, 5*time.Second, "", "xdotool", "windowactivate", "--sync", idDec); err != nil {
-				return nil, err
-			}
+			return nil, errors.New("wmctrl is required to maximize windows on Linux")
 		}
 	case "restore":
 		if _, err := exec.LookPath("wmctrl"); err == nil {
@@ -639,8 +679,10 @@ func windowsToUIElements(wins []WindowInfo, query string, maxElements int) []UIE
 	return out
 }
 
-// LaunchApp launches a desktop target or URL via xdg-open or direct executable invocation.
-func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir string) error {
+// LaunchApp launches a desktop target or URL via xdg-open or direct executable invocation,
+// detached from the request context so the spawned app is never SIGKILLed on tool return,
+// and reaps the child asynchronously to prevent zombie processes.
+func (b *linuxBackend) LaunchApp(_ context.Context, target, args, workingDir string) error {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return errors.New("target is required")
@@ -648,17 +690,23 @@ func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir s
 	var cmd *exec.Cmd
 	if strings.TrimSpace(args) == "" {
 		if _, err := exec.LookPath("xdg-open"); err == nil && (strings.Contains(target, "://") || strings.Contains(target, "/")) {
-			cmd = exec.CommandContext(ctx, "xdg-open", target)
+			cmd = exec.Command("xdg-open", "--", target)
 		} else {
-			cmd = exec.CommandContext(ctx, target)
+			cmd = exec.Command(target)
 		}
 	} else {
-		cmd = exec.CommandContext(ctx, target, strings.Fields(args)...)
+		cmd = exec.Command(target, splitCommandArgs(args)...)
 	}
 	if strings.TrimSpace(workingDir) != "" {
 		cmd.Dir = workingDir
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 // Notify displays a desktop notification via notify-send.
@@ -715,13 +763,29 @@ func (b *linuxBackend) MediaControl(ctx context.Context, action string, steps in
 			_, err := runLinuxCmd(ctx, 5*time.Second, "", "pactl", "set-sink-volume", "@DEFAULT_SINK@", fmt.Sprintf("+%d%%", steps*2))
 			return err
 		}
-		return b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_press", Key: "volume_up"})
+		for i := 0; i < steps; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_press", Key: "volume_up"}); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "volume_down":
 		if _, err := exec.LookPath("pactl"); err == nil {
 			_, err := runLinuxCmd(ctx, 5*time.Second, "", "pactl", "set-sink-volume", "@DEFAULT_SINK@", fmt.Sprintf("-%d%%", steps*2))
 			return err
 		}
-		return b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_press", Key: "volume_down"})
+		for i := 0; i < steps; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_press", Key: "volume_down"}); err != nil {
+				return err
+			}
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported media_control action %q", action)
 	}

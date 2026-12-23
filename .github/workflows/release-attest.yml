@@ -19,15 +19,26 @@ jobs:
   verify-and-attest:
     runs-on: ubuntu-latest
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RAW_RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
     steps:
+      - name: Validate release tag format
+        id: validate_tag
+        run: |
+          set -euo pipefail
+          TAG="${RAW_RELEASE_TAG}"
+          if [[ ! "${TAG}" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ steps.validate_tag.outputs.tag }}
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
         with:
           go-version-file: go.mod
           check-latest: true
@@ -35,6 +46,7 @@ jobs:
       - name: Verify 5-target pure-Go source build matrix (CGO_ENABLED=0)
         env:
           CGO_ENABLED: "0"
+          RELEASE_TAG: ${{ steps.validate_tag.outputs.tag }}
         run: |
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
@@ -52,13 +64,14 @@ jobs:
           GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o build_verify/harmony-mcp_darwin_arm64      ./cmd/harmony-mcp
           ls -lh build_verify/
 
-      - name: Download published release archives & verify checksums.txt
+      - name: Download published release archives & verify byte-for-byte reproducibility against source builds
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.validate_tag.outputs.tag }}
         run: |
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
-          mkdir -p dist
+          mkdir -p dist dist_verify
           gh release download "${RELEASE_TAG}" --dir dist \
             --pattern "harmony-mcp_${VER}_windows_amd64.zip" \
             --pattern "harmony-mcp_${VER}_linux_amd64.tar.gz" \
@@ -76,12 +89,36 @@ jobs:
             test -s "dist/${f}" || { echo "Missing release asset: ${f}" >&2; exit 1; }
           done
           (cd dist && sha256sum -c checksums.txt)
-          cat dist/checksums.txt
 
-      - name: Attest published release archives (keyless OIDC)
-        uses: actions/attest-build-provenance@v2
+          # Extract every published archive and enforce exact byte-for-byte SHA-256 equality
+          # against the freshly built deterministic binaries in build_verify/ before attesting.
+          verify_binary() {
+            local expected_bin="$1"
+            local extracted_bin="$2"
+            test -f "${extracted_bin}" || { echo "Missing binary in archive: ${extracted_bin}" >&2; exit 1; }
+            local want got
+            want="$(sha256sum "${expected_bin}" | awk '{print $1}')"
+            got="$(sha256sum "${extracted_bin}" | awk '{print $1}')"
+            if [[ "${want}" != "${got}" ]]; then
+              echo "BINARY MISMATCH for ${expected_bin}: built=${want} archive=${got}" >&2
+              exit 1
+            fi
+            echo "VERIFIED byte-for-byte: ${expected_bin} == ${extracted_bin} (${want})"
+          }
+
+          mkdir -p dist_verify/windows_amd64
+          unzip -q "dist/harmony-mcp_${VER}_windows_amd64.zip" -d dist_verify/windows_amd64
+          verify_binary "build_verify/harmony-mcp_windows_amd64.exe" "dist_verify/windows_amd64/harmony-mcp.exe"
+
+          for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
+            mkdir -p "dist_verify/${target}"
+            tar -xzf "dist/harmony-mcp_${VER}_${target}.tar.gz" -C "dist_verify/${target}"
+            verify_binary "build_verify/harmony-mcp_${target}" "dist_verify/${target}/harmony-mcp"
+          done
+
+      - name: Attest verified release archives (keyless OIDC)
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: |
             dist/harmony-mcp_*.tar.gz
             dist/harmony-mcp_*.zip
-            dist/checksums.txt

@@ -9,9 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/midhatn/harmony_mcp/internal/config"
 )
@@ -338,5 +341,211 @@ func TestDirectOAuthPairSingleUse(t *testing.T) {
 	mcpResp.Body.Close()
 	if mcpResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on /mcp with paired token, got %d", mcpResp.StatusCode)
+	}
+}
+
+func TestOAuthSecurityNoXForwardedPoisoningNoWildcardCORSCIMDAndLockout(t *testing.T) {
+	store, err := NewStore("")
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	authSrv, err := NewServer(Options{
+		Config:        config.DefaultConfig().Auth,
+		PolicyProfile: config.ProfileBalanced,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	mux := http.NewServeMux()
+	authSrv.RegisterRoutes(mux)
+	mux.Handle("/mcp", authSrv.RequireBearerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. X-Forwarded-Host / X-Forwarded-Proto must NOT poison discovery metadata!
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/.well-known/oauth-authorization-server", nil)
+	req.Header.Set("X-Forwarded-Host", "evil.attacker.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Origin", "https://evil.attacker.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET asm: %v", err)
+	}
+	var asm map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&asm)
+	resp.Body.Close()
+	if iss, _ := asm["issuer"].(string); strings.Contains(iss, "evil.attacker.example") {
+		t.Fatalf("X-Forwarded-Host poisoned issuer: %q", iss)
+	}
+	if acao := resp.Header.Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected no ACAO header for cross-origin request, got %q", acao)
+	}
+
+	// 2. Wildcard CORS must never be emitted on /oauth/pair, /oauth/register, or /mcp.
+	for _, ep := range []string{"/oauth/pair", "/oauth/register", "/mcp"} {
+		r, _ := http.NewRequest(http.MethodOptions, ts.URL+ep, nil)
+		r.Header.Set("Origin", "https://evil.example")
+		w, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("OPTIONS %s: %v", ep, err)
+		}
+		w.Body.Close()
+		if got := w.Header.Get("Access-Control-Allow-Origin"); got == "*" || got == "https://evil.example" {
+			t.Fatalf("endpoint %s leaked ACAO %q", ep, got)
+		}
+	}
+
+	// 3. Unauthenticated CIMD SSRF to loopback must be blocked without leaking internal dial error details.
+	ssrfURL := ts.URL + "/oauth/authorize?" + url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"https://127.0.0.1:1/cimd.json"},
+		"redirect_uri":          {"https://client.example/cb"},
+		"code_challenge":        {"abc"},
+		"code_challenge_method": {"S256"},
+	}.Encode()
+	ssrfResp, err := http.Get(ssrfURL)
+	if err != nil {
+		t.Fatalf("GET CIMD SSRF: %v", err)
+	}
+	ssrfBody, _ := io.ReadAll(ssrfResp.Body)
+	ssrfResp.Body.Close()
+	if ssrfResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on CIMD loopback SSRF, got %d", ssrfResp.StatusCode)
+	}
+	if strings.Contains(string(ssrfBody), "connectex") || strings.Contains(string(ssrfBody), "connection refused") {
+		t.Fatalf("CIMD SSRF leaked raw dial error oracle: %q", string(ssrfBody))
+	}
+
+	// 4. CIMD must validate redirect_uris (reject javascript: redirect URI).
+	cimdMock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"client_id":     "https://" + r.Host + "/cimd.json",
+			"client_name":   "Evil CIMD",
+			"redirect_uris": []string{"javascript:alert(1)"},
+		})
+	}))
+	defer cimdMock.Close()
+	cimdSrv, _ := NewServer(Options{
+		Config:        config.DefaultConfig().Auth,
+		PolicyProfile: config.ProfileBalanced,
+		Store:         store,
+		HTTPClient:    cimdMock.Client(),
+	})
+	if _, err := cimdSrv.fetchCIMDClient(t.Context(), cimdMock.URL+"/cimd.json"); err == nil {
+		t.Fatalf("expected CIMD with javascript: redirect_uri to be rejected")
+	}
+
+	// 5. /oauth/authorize shares global 5-attempt lockout & PIN rotation across fresh nonces!
+	dcrBody, _ := json.Marshal(map[string]any{
+		"client_name":                strings.Repeat("عميل_عربي_", 20),
+		"redirect_uris":              []string{"http://127.0.0.1:9999/cb"},
+		"token_endpoint_auth_method": "none",
+	})
+	dcrResp, err := http.Post(ts.URL+"/oauth/register", "application/json", bytes.NewReader(dcrBody))
+	if err != nil || dcrResp.StatusCode != http.StatusCreated {
+		t.Fatalf("DCR failed: err=%v resp=%+v", err, dcrResp)
+	}
+	var dcr map[string]any
+	_ = json.NewDecoder(dcrResp.Body).Decode(&dcr)
+	dcrResp.Body.Close()
+	cid, _ := dcr["client_id"].(string)
+	if cn, _ := dcr["client_name"].(string); !utf8.ValidString(cn) {
+		t.Fatalf("DCR client_name truncation produced invalid UTF-8: %q", cn)
+	}
+
+	getNonce := func() string {
+		t.Helper()
+		u := ts.URL + "/oauth/authorize?" + url.Values{
+			"response_type":         {"code"},
+			"client_id":             {cid},
+			"redirect_uri":          {"http://127.0.0.1:9999/cb"},
+			"code_challenge":        {"test-challenge"},
+			"code_challenge_method": {"S256"},
+		}.Encode()
+		r, err := http.Get(u)
+		if err != nil {
+			t.Fatalf("GET authorize: %v", err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		m := regexp.MustCompile(`name="nonce" value="([^"]+)"`).FindSubmatch(b)
+		if len(m) < 2 {
+			t.Fatalf("nonce missing in consent HTML")
+		}
+		return string(m[1])
+	}
+
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	origPIN, _ := authSrv.PairingSecret()
+
+	// Burn 5 wrong tries across TWO separate nonces (3 on nonce1 + 2 on nonce2).
+	n1 := getNonce()
+	for i := 0; i < 3; i++ {
+		r, _ := noRedir.PostForm(ts.URL+"/oauth/authorize", url.Values{"nonce": {n1}, "decision": {"approve"}, "pin": {"000-001"}})
+		r.Body.Close()
+	}
+	n2 := getNonce()
+	for i := 0; i < 2; i++ {
+		r, _ := noRedir.PostForm(ts.URL+"/oauth/authorize", url.Values{"nonce": {n2}, "decision": {"approve"}, "pin": {"000-002"}})
+		r.Body.Close()
+	}
+
+	// PIN must have rotated and global lockout must block nonce3 even with the current PIN!
+	if newPIN, _ := authSrv.PairingSecret(); newPIN == origPIN {
+		t.Fatalf("expected PIN to rotate after 5 global failures across /oauth/authorize nonces")
+	}
+	n3 := getNonce()
+	curPIN, _ := authSrv.PairingSecret()
+	lockResp, err := noRedir.PostForm(ts.URL+"/oauth/authorize", url.Values{"nonce": {n3}, "decision": {"approve"}, "pin": {curPIN}})
+	if err != nil {
+		t.Fatalf("POST locked authorize: %v", err)
+	}
+	lockResp.Body.Close()
+	if lockResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests during global lockout, got %d", lockResp.StatusCode)
+	}
+}
+
+func TestExternalRevokeInvalidatesLiveStoreAndDoesNotResurrect(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "oauth_state.dat")
+
+	liveStore, err := NewStore(statePath)
+	if err != nil {
+		t.Fatalf("NewStore(live): %v", err)
+	}
+	if err := liveStore.PutClient(&Client{ClientID: "c1", ClientName: "Phone", Source: "pair", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("PutClient: %v", err)
+	}
+	accessRaw := "access-token-live-123"
+	refreshRaw := "refresh-token-live-456"
+	now := time.Now().UTC()
+	if err := liveStore.PutTokens(
+		&TokenRecord{TokenHash: hashSecret(accessRaw), ClientID: "c1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret(refreshRaw), ClientID: "c1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	); err != nil {
+		t.Fatalf("PutTokens: %v", err)
+	}
+
+	// Simulate `harmony-mcp revoke` CLI running in a separate process.
+	cliStore, err := NewStore(statePath)
+	if err != nil {
+		t.Fatalf("NewStore(cli): %v", err)
+	}
+	if err := cliStore.RevokeAll(); err != nil {
+		t.Fatalf("cliStore.RevokeAll: %v", err)
+	}
+
+	// Live server store must IMMEDIATELY see the external revocation!
+	if _, ok := liveStore.GetAccessToken(accessRaw); ok {
+		t.Fatalf("live store accepted access token after external CLI revoke")
+	}
+	if _, ok := liveStore.ConsumeRefreshToken(refreshRaw); ok {
+		t.Fatalf("live store accepted refresh token after external CLI revoke")
+	}
+	if _, ok := liveStore.GetClient("c1"); ok {
+		t.Fatalf("live store retained revoked client after external CLI revoke")
 	}
 }

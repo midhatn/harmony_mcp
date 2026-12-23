@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -63,6 +64,8 @@ var globalUIA = &uiaWorker{}
 
 const uiaWorkerScript = `
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
@@ -271,11 +274,15 @@ func (w *uiaWorker) ensureStartedLocked() error {
 	select {
 	case err := <-readyCh:
 		if err != nil {
+			_ = stdin.Close()
 			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 			return err
 		}
 	case <-time.After(10 * time.Second):
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return errors.New("timed out starting UIA worker")
 	}
 
@@ -323,11 +330,16 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 		line string
 		err  error
 	}
+	stdout := w.stdout
+	if stdout == nil {
+		w.resetLocked()
+		return nil, errors.New("UIA worker stdout not initialized")
+	}
 	resCh := make(chan readRes, 1)
-	go func() {
-		line, err := w.stdout.ReadString('\n')
+	go func(r *bufio.Reader) {
+		line, err := r.ReadString('\n')
 		resCh <- readRes{line: line, err: err}
-	}()
+	}(stdout)
 
 	timeout := time.NewTimer(8 * time.Second)
 	defer timeout.Stop()
@@ -525,31 +537,49 @@ func (b *windowsBackend) inspectUIWith(
 	return elems, winTitle, nil
 }
 
-// Notify displays a native Windows toast notification.
-func (b *windowsBackend) Notify(ctx context.Context, title, message string) error {
-	if strings.TrimSpace(title) == "" {
-		title = "Harmony MCP"
-	}
-	esc := func(s string) string {
-		s = strings.ReplaceAll(s, "&", "&amp;")
-		s = strings.ReplaceAll(s, "<", "&lt;")
-		s = strings.ReplaceAll(s, ">", "&gt;")
-		s = strings.ReplaceAll(s, "'", "''")
-		return s
-	}
-	script := fmt.Sprintf(`
+// notifyToastScript is a compile-time constant PowerShell script that reads notification
+// text strictly from environment variables and inserts it via XML DOM CreateTextNode,
+// completely eliminating PowerShell command injection and XML injection.
+const notifyToastScript = `
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>%s</text><text id='2'>%s</text></binding></visual></toast>")
+$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'></text><text id='2'></text></binding></visual></toast>")
+$nodes = $xml.GetElementsByTagName("text")
+if ($nodes.Count -ge 2) {
+  [void]$nodes.Item(0).AppendChild($xml.CreateTextNode([string]$env:HARMONY_NOTIFY_TITLE))
+  [void]$nodes.Item(1).AppendChild($xml.CreateTextNode([string]$env:HARMONY_NOTIFY_MESSAGE))
+}
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe')
 $notifier.Show($toast)
-`, esc(title), esc(message))
+`
 
+func buildNotifyCommand(ctx context.Context, title, message string) *exec.Cmd {
+	if strings.TrimSpace(title) == "" {
+		title = "Harmony MCP"
+	}
+	cleanTitle := strings.ReplaceAll(title, "\x00", "")
+	cleanMsg := strings.ReplaceAll(message, "\x00", "")
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", notifyToastScript)
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(k, "HARMONY_NOTIFY_TITLE") || strings.EqualFold(k, "HARMONY_NOTIFY_MESSAGE") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "HARMONY_NOTIFY_TITLE="+cleanTitle, "HARMONY_NOTIFY_MESSAGE="+cleanMsg)
+	cmd.Env = env
+	return cmd
+}
+
+// Notify displays a native Windows toast notification with zero script interpolation.
+func (b *windowsBackend) Notify(ctx context.Context, title, message string) error {
 	execCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(execCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd := buildNotifyCommand(execCtx, title, message)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("toast notification failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}

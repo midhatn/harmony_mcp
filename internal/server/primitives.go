@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/policy"
 	"github.com/midhatn/harmony_mcp/internal/sanitize"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
@@ -89,7 +90,7 @@ func registerHarmonyResources(srv *mcp.Server, deps tools.Dependencies) {
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		if deps.Policy != nil {
-			if err := deps.Policy.CheckTool("resource:harmony_system_info", true); err != nil {
+			if err := deps.Policy.CheckResource("resource:harmony_system_info", "system_info", true); err != nil {
 				return nil, err
 			}
 		}
@@ -130,7 +131,7 @@ func registerHarmonyResources(srv *mcp.Server, deps tools.Dependencies) {
 		MIMEType:    "text/plain",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		if deps.Policy != nil {
-			if err := deps.Policy.CheckTool("resource:harmony_clipboard", true); err != nil {
+			if err := deps.Policy.CheckResource("resource:harmony_clipboard", "clipboard_get", true); err != nil {
 				return nil, err
 			}
 		}
@@ -138,9 +139,15 @@ func registerHarmonyResources(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return nil, err
 		}
+		cleaned := sanitize.Text(text)
+		if deps.Policy != nil {
+			if maxBytes := deps.Policy.Config().MaxOutputBytes; maxBytes > 0 {
+				cleaned = policy.TruncateUTF8Bytes(cleaned, maxBytes, "...(truncated)")
+			}
+		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
-				{URI: req.Params.URI, MIMEType: "text/plain", Text: sanitize.Text(text)},
+				{URI: req.Params.URI, MIMEType: "text/plain", Text: cleaned},
 			},
 		}, nil
 	})
@@ -153,7 +160,7 @@ func registerHarmonyResources(srv *mcp.Server, deps tools.Dependencies) {
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		if deps.Policy != nil {
-			if err := deps.Policy.CheckTool("resource:harmony_windows", true); err != nil {
+			if err := deps.Policy.CheckResource("resource:harmony_windows", "window_list", true); err != nil {
 				return nil, err
 			}
 		}
@@ -202,6 +209,11 @@ func registerHarmonyPrompts(srv *mcp.Server, deps tools.Dependencies) {
 			},
 		},
 	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		if deps.Policy != nil {
+			if err := deps.Policy.CheckTool("prompt:inspect_screen", true); err != nil {
+				return nil, err
+			}
+		}
 		args := map[string]string{}
 		if req != nil && req.Params != nil && req.Params.Arguments != nil {
 			args = req.Params.Arguments
@@ -248,6 +260,11 @@ func registerHarmonyPrompts(srv *mcp.Server, deps tools.Dependencies) {
 			},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		if deps.Policy != nil {
+			if err := deps.Policy.CheckTool("prompt:summarize_workspace", true); err != nil {
+				return nil, err
+			}
+		}
 		var targetPath string
 		if req != nil && req.Params != nil && req.Params.Arguments != nil {
 			targetPath = sanitize.Label(strings.TrimSpace(req.Params.Arguments["path"]))
@@ -255,11 +272,13 @@ func registerHarmonyPrompts(srv *mcp.Server, deps tools.Dependencies) {
 
 		var sb strings.Builder
 		sb.WriteString("Summarize the host machine workspace using the live context below.\n")
-		if info, err := deps.Platform.SystemInfo(ctx); err == nil && info != nil {
-			fmt.Fprintf(&sb, "Host: %s (%s/%s, %d CPUs, %d MB RAM, cwd=%s)\n",
-				sanitize.Label(info.Hostname), info.OS, info.Arch, info.NumCPU, info.TotalMemoryMB, sanitize.Label(info.WorkingDir))
+		if deps.Policy == nil || deps.Policy.ToolAllowed("system_info", true) {
+			if info, err := deps.Platform.SystemInfo(ctx); err == nil && info != nil {
+				fmt.Fprintf(&sb, "Host: %s (%s/%s, %d CPUs, %d MB RAM, cwd=%s)\n",
+					sanitize.Label(info.Hostname), info.OS, info.Arch, info.NumCPU, info.TotalMemoryMB, sanitize.Label(info.WorkingDir))
+			}
 		}
-		if !deps.Headless {
+		if !deps.Headless && (deps.Policy == nil || deps.Policy.ToolAllowed("window_list", true)) {
 			if wins, err := deps.Platform.ListWindows(ctx, ""); err == nil && len(wins) > 0 {
 				sb.WriteString("Open windows:\n")
 				limit := min(len(wins), 12)
@@ -320,7 +339,7 @@ func registerHarmonyTasks(srv *mcp.Server, deps tools.Dependencies) {
 	_ = mcp.AddReceivingCustomMethod(srv, "tasks/cancel",
 		func(_ context.Context, _ *mcp.ServerSession, params *TaskCancelParams) (*TaskResult, error) {
 			if deps.Policy != nil {
-				if err := deps.Policy.CheckTool("tasks/cancel", true); err != nil {
+				if err := deps.Policy.CheckTool("tasks/cancel", false); err != nil {
 					return nil, err
 				}
 			}

@@ -63,8 +63,9 @@ func ClientNameFromContext(ctx context.Context) string {
 		if name, ok := ti.Extra["client_name"].(string); ok {
 			name = strings.TrimSpace(name)
 			if name != "" {
-				if len(name) > 22 {
-					name = name[:22]
+				runes := []rune(name)
+				if len(runes) > 22 {
+					name = string(runes[:22])
 				}
 				return name
 			}
@@ -110,6 +111,34 @@ type ExecutionTracker struct {
 	history       map[string]TaskSnapshot
 	historyOrder  []string
 	onCountChange func(count int)
+	cleanups      []func()
+}
+
+// RegisterCleanup registers a shutdown hook invoked when ExecutionTracker.Close() is called
+// (for example, terminating interactive shell sessions and removing temporary spill logs).
+func (t *ExecutionTracker) RegisterCleanup(fn func()) {
+	if t == nil || fn == nil {
+		return
+	}
+	t.mu.Lock()
+	t.cleanups = append(t.cleanups, fn)
+	t.mu.Unlock()
+}
+
+// Close cancels all active tasks and invokes all registered shutdown cleanup hooks.
+func (t *ExecutionTracker) Close() error {
+	if t == nil {
+		return nil
+	}
+	t.CancelAll()
+	t.mu.Lock()
+	fns := append([]func(){}, t.cleanups...)
+	t.cleanups = nil
+	t.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+	return nil
 }
 
 // NewExecutionTracker constructs an ExecutionTracker.

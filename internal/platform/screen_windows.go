@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -89,8 +91,63 @@ type bitmapInfo struct {
 	Colors [1]uint32
 }
 
+const (
+	maxGDICaptureDim    = 16384
+	maxGDICapturePixels = 64 * 1024 * 1024
+)
+
+type enumMonitorsState struct {
+	displays []DisplayInfo
+}
+
+var (
+	enumMonitorsOnce   sync.Once
+	enumMonitorsCB     uintptr
+	enumMonitorsNextID atomic.Uintptr
+	enumMonitorsStates sync.Map // map[uintptr]*enumMonitorsState
+)
+
+func getEnumMonitorsCallback() uintptr {
+	enumMonitorsOnce.Do(func() {
+		enumMonitorsCB = syscall.NewCallback(enumMonitorsProc)
+	})
+	return enumMonitorsCB
+}
+
+func enumMonitorsProc(hMon uintptr, _ uintptr, _ uintptr, dwData uintptr) uintptr {
+	v, ok := enumMonitorsStates.Load(dwData)
+	if !ok {
+		return 1
+	}
+	st := v.(*enumMonitorsState)
+	var mi monitorInfoExW
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+		scale := 1.0
+		if procGetDpiForMonitor.Find() == nil {
+			var dpiX, dpiY uint32
+			hr, _, _ := procGetDpiForMonitor.Call(hMon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
+			if hr == 0 && dpiX > 0 {
+				scale = math.Round(float64(dpiX)/96.0*100) / 100
+			}
+		}
+		st.displays = append(st.displays, DisplayInfo{
+			Index:       len(st.displays),
+			Name:        windows.UTF16ToString(mi.Device[:]),
+			Primary:     (mi.Flags & monitorInfoPrimary) != 0,
+			X:           int(mi.Monitor.Left),
+			Y:           int(mi.Monitor.Top),
+			Width:       int(mi.Monitor.Right - mi.Monitor.Left),
+			Height:      int(mi.Monitor.Bottom - mi.Monitor.Top),
+			ScaleFactor: scale,
+		})
+	}
+	return 1
+}
+
 // ListDisplays enumerates all connected Windows monitors with physical bounds and DPI scale factors.
-// Results are cached briefly so repeated screenshots and gui_batch captures skip monitor enumeration.
+// Results are cached briefly and enumeration uses a single package-level callback via sync.Once
+// to avoid leaking permanent Go runtime callback slots.
 func (b *windowsBackend) ListDisplays(_ context.Context) ([]DisplayInfo, error) {
 	const displayCacheTTL = 2 * time.Second
 	b.displayMu.Lock()
@@ -99,34 +156,13 @@ func (b *windowsBackend) ListDisplays(_ context.Context) ([]DisplayInfo, error) 
 		return append([]DisplayInfo(nil), b.displays...), nil
 	}
 
-	var displays []DisplayInfo
-	cb := syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
-		var mi monitorInfoExW
-		mi.Size = uint32(unsafe.Sizeof(mi))
-		if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
-			scale := 1.0
-			if procGetDpiForMonitor.Find() == nil {
-				var dpiX, dpiY uint32
-				hr, _, _ := procGetDpiForMonitor.Call(hMon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
-				if hr == 0 && dpiX > 0 {
-					scale = math.Round(float64(dpiX)/96.0*100) / 100
-				}
-			}
-			displays = append(displays, DisplayInfo{
-				Index:       len(displays),
-				Name:        windows.UTF16ToString(mi.Device[:]),
-				Primary:     (mi.Flags & monitorInfoPrimary) != 0,
-				X:           int(mi.Monitor.Left),
-				Y:           int(mi.Monitor.Top),
-				Width:       int(mi.Monitor.Right - mi.Monitor.Left),
-				Height:      int(mi.Monitor.Bottom - mi.Monitor.Top),
-				ScaleFactor: scale,
-			})
-		}
-		return 1
-	})
+	st := &enumMonitorsState{}
+	token := enumMonitorsNextID.Add(1)
+	enumMonitorsStates.Store(token, st)
+	defer enumMonitorsStates.Delete(token)
 
-	procEnumDisplayMonitors.Call(0, 0, cb, 0)
+	procEnumDisplayMonitors.Call(0, 0, getEnumMonitorsCallback(), token)
+	displays := st.displays
 	if len(displays) == 0 {
 		return nil, errors.New("no displays found")
 	}
@@ -230,6 +266,9 @@ func captureDesktopGDI(x, y, w, h int) (*image.RGBA, error) {
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("capture width and height must be > 0")
 	}
+	if w > maxGDICaptureDim || h > maxGDICaptureDim || int64(w)*int64(h) > maxGDICapturePixels {
+		return nil, fmt.Errorf("capture dimensions %dx%d exceed maximum allowed size", w, h)
+	}
 	screenDC, _, err := procGetDC.Call(0)
 	if screenDC == 0 {
 		return nil, fmt.Errorf("GetDC failed: %w", err)
@@ -291,6 +330,9 @@ func captureWindowGDI(hwnd uintptr, w, h int) (*image.RGBA, error) {
 }
 
 func extractRGBAFromBitmap(dc, hBmp uintptr, w, h int) (*image.RGBA, error) {
+	if w <= 0 || h <= 0 || w > maxGDICaptureDim || h > maxGDICaptureDim || int64(w)*int64(h) > maxGDICapturePixels {
+		return nil, fmt.Errorf("capture dimensions %dx%d exceed maximum allowed size", w, h)
+	}
 	var bi bitmapInfo
 	bi.Header.Size = uint32(unsafe.Sizeof(bi.Header))
 	bi.Header.Width = int32(w)

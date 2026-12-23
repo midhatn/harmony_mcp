@@ -23,23 +23,35 @@ type ControlEvent struct {
 	Timestamp  time.Time `json:"ts"`
 }
 
+const maxSSESubscribers = 32
+
 // EventBroker fans out live server control & activity events to connected Bearer SSE clients.
 type EventBroker struct {
-	mu   sync.RWMutex
-	subs map[chan ControlEvent]struct{}
+	mu      sync.RWMutex
+	subs    map[chan ControlEvent]struct{}
+	maxSubs int
 }
 
-// NewEventBroker creates a new SSE EventBroker.
+// NewEventBroker creates a new SSE EventBroker with a bounded subscriber cap.
 func NewEventBroker() *EventBroker {
 	return &EventBroker{
-		subs: make(map[chan ControlEvent]struct{}),
+		subs:    make(map[chan ControlEvent]struct{}),
+		maxSubs: maxSSESubscribers,
 	}
 }
 
-// Subscribe registers a new SSE listener channel and returns its unsubscribe function.
-func (b *EventBroker) Subscribe() (<-chan ControlEvent, func()) {
-	ch := make(chan ControlEvent, 32)
+// TrySubscribe registers a new SSE listener channel if under the subscriber cap.
+func (b *EventBroker) TrySubscribe() (<-chan ControlEvent, func(), bool) {
 	b.mu.Lock()
+	limit := b.maxSubs
+	if limit <= 0 {
+		limit = maxSSESubscribers
+	}
+	if len(b.subs) >= limit {
+		b.mu.Unlock()
+		return nil, nil, false
+	}
+	ch := make(chan ControlEvent, 32)
 	b.subs[ch] = struct{}{}
 	b.mu.Unlock()
 	return ch, func() {
@@ -49,7 +61,18 @@ func (b *EventBroker) Subscribe() (<-chan ControlEvent, func()) {
 			close(ch)
 		}
 		b.mu.Unlock()
+	}, true
+}
+
+// Subscribe registers a new SSE listener channel and returns its unsubscribe function.
+func (b *EventBroker) Subscribe() (<-chan ControlEvent, func()) {
+	ch, unsub, ok := b.TrySubscribe()
+	if !ok {
+		closedCh := make(chan ControlEvent)
+		close(closedCh)
+		return closedCh, func() {}
 	}
+	return ch, unsub
 }
 
 // Publish sends an event to all active SSE subscribers without blocking slow clients.
@@ -105,6 +128,14 @@ func (b *EventBroker) ServeSSE(w http.ResponseWriter, r *http.Request, pol *poli
 		return
 	}
 
+	// Subscribe BEFORE capturing initial state snapshot so no pause/cancel event can be missed.
+	ch, unsub, subscribed := b.TrySubscribe()
+	if !subscribed {
+		http.Error(w, "too many active SSE subscribers", http.StatusServiceUnavailable)
+		return
+	}
+	defer unsub()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -125,16 +156,15 @@ func (b *EventBroker) ServeSSE(w http.ResponseWriter, r *http.Request, pol *poli
 
 	paused := pol != nil && pol.Paused()
 	active := tracker.ActiveCount()
-	_ = writeEvent(ControlEvent{
+	if err := writeEvent(ControlEvent{
 		Type:       "connected",
 		Paused:     &paused,
 		ActiveJobs: &active,
 		Version:    Version,
 		Timestamp:  time.Now().UTC(),
-	})
-
-	ch, unsub := b.Subscribe()
-	defer unsub()
+	}); err != nil {
+		return
+	}
 
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()

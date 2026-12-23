@@ -79,8 +79,9 @@ func MergeConfigFiles(cfg config.HubConfig, extraFiles []string) (config.HubConf
 			}
 		}
 	}
-	if len(cfg.Servers) > 0 {
-		cfg.Enabled = true
+	if cfg.Enabled == nil && len(cfg.Servers) > 0 {
+		t := true
+		cfg.Enabled = &t
 	}
 	return cfg, nil
 }

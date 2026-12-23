@@ -189,6 +189,7 @@ func extractARGB(img image.Image) ([]uint32, bool) {
 
 	switch src := img.(type) {
 	case *image.RGBA:
+		// image.RGBA stores alpha-premultiplied RGB; VP8L expects straight (non-premultiplied) ARGB.
 		for y := 0; y < h; y++ {
 			rowOff := (b.Min.Y+y-src.Rect.Min.Y)*src.Stride + (b.Min.X-src.Rect.Min.X)*4
 			dstOff := y * w
@@ -200,6 +201,13 @@ func extractARGB(img image.Image) ([]uint32, bool) {
 				a := uint32(src.Pix[off+3])
 				if a != 255 {
 					alphaUsed = true
+					if a == 0 {
+						r, g, bl = 0, 0, 0
+					} else {
+						r = min(255, (r*255+a/2)/a)
+						g = min(255, (g*255+a/2)/a)
+						bl = min(255, (bl*255+a/2)/a)
+					}
 				}
 				pixels[dstOff+x] = (a << 24) | (r << 16) | (g << 8) | bl
 			}
@@ -221,15 +229,26 @@ func extractARGB(img image.Image) ([]uint32, bool) {
 			}
 		}
 	default:
+		// color.Color.RGBA() returns alpha-premultiplied 16-bit channels; un-premultiply into straight ARGB.
 		for y := 0; y < h; y++ {
 			dstOff := y * w
 			for x := 0; x < w; x++ {
 				r16, g16, b16, a16 := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				var r, g, bl uint32
 				a := a16 >> 8
-				if a != 255 {
+				if a16 != 0xffff {
 					alphaUsed = true
+					if a16 > 0 {
+						r = min(255, ((r16*0xffff+a16/2)/a16)>>8)
+						g = min(255, ((g16*0xffff+a16/2)/a16)>>8)
+						bl = min(255, ((b16*0xffff+a16/2)/a16)>>8)
+					}
+				} else {
+					r = r16 >> 8
+					g = g16 >> 8
+					bl = b16 >> 8
 				}
-				pixels[dstOff+x] = (a << 24) | ((r16 >> 8) << 16) | ((g16 >> 8) << 8) | (b16 >> 8)
+				pixels[dstOff+x] = (a << 24) | (r << 16) | (g << 8) | bl
 			}
 		}
 	}

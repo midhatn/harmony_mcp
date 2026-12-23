@@ -31,6 +31,16 @@ func TestComputeTargetDimensionsMobileVLM(t *testing.T) {
 	if zw != 240 || zh != 140 {
 		t.Fatalf("expected small ROI crop to preserve native 240x140, got %dx%d", zw, zh)
 	}
+
+	// snap32 must NEVER violate maxW or upscale small native crops when align32=true!
+	bw, bh := ComputeTargetDimensions(336, 336, 350, 121, true)
+	if bw > 336 || bh > 336 || bw > 350 || bw%32 != 0 || bh%32 != 0 {
+		t.Fatalf("ComputeTargetDimensions(336,336,350,121,true) = %dx%d (violated maxW/no-upscale/align32)", bw, bh)
+	}
+	cw, ch := ComputeTargetDimensions(1000, 500, 350, 0, true)
+	if cw > 350 || cw%32 != 0 || ch%32 != 0 {
+		t.Fatalf("ComputeTargetDimensions(1000,500,350,0,true) = %dx%d (exceeded maxW=350)", cw, ch)
+	}
 }
 
 func TestProcessCapturedFrameDHashDedupAndSoM(t *testing.T) {

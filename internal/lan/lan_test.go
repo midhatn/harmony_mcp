@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestIsAllowedHostFailClosedAndLAN(t *testing.T) {
@@ -236,5 +237,37 @@ func TestCertFingerprintHexAndPairURITOFU(t *testing.T) {
 	peerHex := hex.EncodeToString(peerSum[:])
 	if peerHex != u1.Query().Get("cert_sha256") {
 		t.Fatalf("TOFU pin mismatch: peer=%q uri=%q", peerHex, u1.Query().Get("cert_sha256"))
+	}
+}
+
+func TestEnsureSelfSignedCertRegeneratesOnExtraHostChangeAndMDNSUTF8(t *testing.T) {
+	dir := t.TempDir()
+	_, fp1, err := EnsureSelfSignedCert(dir, []string{"host-a.local"})
+	if err != nil {
+		t.Fatalf("first cert: %v", err)
+	}
+	_, fp2, err := EnsureSelfSignedCert(dir, []string{"host-a.local"})
+	if err != nil || fp2 != fp1 {
+		t.Fatalf("expected same cert reused for identical DNS SANs: fp1=%q fp2=%q err=%v", fp1, fp2, err)
+	}
+	// Adding a new extraHost DNS SAN must regenerate instead of silently reusing stale cert!
+	_, fp3, err := EnsureSelfSignedCert(dir, []string{"host-a.local", "host-b.ts.net"})
+	if err != nil {
+		t.Fatalf("third cert: %v", err)
+	}
+	if fp3 == fp1 {
+		t.Fatalf("expected certificate regeneration when extraHosts DNS SAN changed")
+	}
+
+	// mDNS label and TXT truncation must remain valid UTF-8 on multi-byte Arabic/CJK strings.
+	longLabel := strings.Repeat("مرحبا", 20)
+	dnsEnc := encodeDNSName(longLabel + ".local.")
+	if lLen := int(dnsEnc[0]); lLen > 63 || !utf8.Valid(dnsEnc[1:1+lLen]) {
+		t.Fatalf("encodeDNSName produced invalid UTF-8 label (len=%d)", lLen)
+	}
+	longTXT := "name=" + strings.Repeat("日本語テスト", 30)
+	txtEnc := encodeTXTRecords([]string{longTXT})
+	if tLen := int(txtEnc[0]); tLen > 255 || !utf8.Valid(txtEnc[1:1+tLen]) {
+		t.Fatalf("encodeTXTRecords produced invalid UTF-8 TXT entry (len=%d)", tLen)
 	}
 }

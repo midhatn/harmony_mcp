@@ -7,6 +7,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/policy"
 	"github.com/midhatn/harmony_mcp/internal/sanitize"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
@@ -200,7 +201,7 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 		Description: "Live JSON snapshot of host OS, memory, disks, and network.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if err := deps.Policy.CheckTool("resource:system_summary", true); err != nil {
+		if err := deps.Policy.CheckResource("resource:system_summary", "system_info", true); err != nil {
 			return nil, err
 		}
 		info, err := deps.Platform.SystemInfo(ctx)
@@ -229,16 +230,20 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 		Description: "Current text stored in the host computer's clipboard.",
 		MIMEType:    "text/plain",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if err := deps.Policy.CheckTool("resource:clipboard", true); err != nil {
+		if err := deps.Policy.CheckResource("resource:clipboard", "clipboard_get", true); err != nil {
 			return nil, err
 		}
 		text, err := deps.Platform.ClipboardGet(ctx)
 		if err != nil {
 			return nil, err
 		}
+		cleaned := sanitize.Text(text)
+		if maxBytes := deps.Policy.Config().MaxOutputBytes; maxBytes > 0 {
+			cleaned = policy.TruncateUTF8Bytes(cleaned, maxBytes, "...(truncated)")
+		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
-				{URI: req.Params.URI, MIMEType: "text/plain", Text: sanitize.Text(text)},
+				{URI: req.Params.URI, MIMEType: "text/plain", Text: cleaned},
 			},
 		}, nil
 	})
