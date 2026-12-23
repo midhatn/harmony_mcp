@@ -174,9 +174,20 @@ type bitmapInfo struct {
 }
 
 var (
-	activeOverlayMu sync.RWMutex
-	activeOverlay   *winOverlay
+	activeOverlayMu    sync.RWMutex
+	activeOverlay      *winOverlay
+	overlayWndProcOnce sync.Once
+	borderWndProcPtr   uintptr
+	pillWndProcPtr     uintptr
 )
+
+func getOverlayWndProcs() (uintptr, uintptr) {
+	overlayWndProcOnce.Do(func() {
+		borderWndProcPtr = syscall.NewCallback(borderWndProc)
+		pillWndProcPtr = syscall.NewCallback(pillWndProc)
+	})
+	return borderWndProcPtr, pillWndProcPtr
+}
 
 type winOverlay struct {
 	opts      Options
@@ -312,8 +323,7 @@ func (o *winOverlay) runLoop() {
 	borderClass, _ := windows.UTF16PtrFromString("HarmonyMCPBorderOverlay")
 	pillClass, _ := windows.UTF16PtrFromString("HarmonyMCPStatusPill")
 
-	borderProc := syscall.NewCallback(borderWndProc)
-	pillProc := syscall.NewCallback(pillWndProc)
+	borderProc, pillProc := getOverlayWndProcs()
 
 	wcBorder := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
@@ -356,6 +366,10 @@ func (o *winOverlay) runLoop() {
 	)
 
 	if o.borderHwnd == 0 {
+		if o.pillHwnd != 0 {
+			procDestroyWindow.Call(o.pillHwnd)
+			o.pillHwnd = 0
+		}
 		close(o.readyCh)
 		return
 	}

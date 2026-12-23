@@ -126,3 +126,64 @@ func TestDarwinParsersAndExcludeProcesses(t *testing.T) {
 		t.Fatalf("mapDarwinModifier(cmd) = (%q, %v)", mod, ok)
 	}
 }
+
+func TestSpacebarEvdevMediaKeysQuotedArgsAndDarwinHelpers(t *testing.T) {
+	// 1. Spacebar " " must be reachable across Linux X11, Linux Wayland (ydotool), and macOS!
+	if ks, err := mapLinuxX11Key(" "); err != nil || ks != "space" {
+		t.Fatalf("mapLinuxX11Key(' ') = (%q, %v), want ('space', nil)", ks, err)
+	}
+	if code, err := mapLinuxYdotoolKey(" "); err != nil || code != 57 {
+		t.Fatalf("mapLinuxYdotoolKey(' ') = (%d, %v), want (57, nil)", code, err)
+	}
+	if code, ok := mapDarwinKeyCode(" "); !ok || code != 49 {
+		t.Fatalf("mapDarwinKeyCode(' ') = (%d, %v), want (49, true)", code, ok)
+	}
+
+	// 2. Linux evdev media/volume/printscreen/+ keys must all map cleanly.
+	for _, k := range []string{"volume_up", "volume_down", "volume_mute", "media_play_pause", "media_next", "media_prev", "media_stop", "printscreen", "+", "plus"} {
+		if code, err := mapLinuxYdotoolKey(k); err != nil || code <= 0 {
+			t.Errorf("mapLinuxYdotoolKey(%q) = (%d, %v), expected valid evdev code", k, code, err)
+		}
+	}
+
+	// 3. macOS key_down/key_up keycode lookup supports modifiers and alphanumerics.
+	for _, k := range []string{"shift", "cmd", "ctrl", "alt", "a", "z", "0", "9"} {
+		if _, ok := mapDarwinKeyCode(k); !ok {
+			t.Errorf("mapDarwinKeyCode(%q) returned ok=false", k)
+		}
+	}
+
+	// 4. Quoted argument splitting preserves spaces inside quotes.
+	gotArgs := splitCommandArgs(`--file "My Report.pdf" --title 'Hello World' plain`)
+	wantArgs := []string{"--file", "My Report.pdf", "--title", "Hello World", "plain"}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("splitCommandArgs = %#v, want %#v", gotArgs, wantArgs)
+	}
+
+	// 5. macOS synthesized window handle index extraction.
+	if idx := darwinWindowIndexFromHandle(1001*1000 + 2 + 1); idx != 2 {
+		t.Fatalf("darwinWindowIndexFromHandle = %d, want 2", idx)
+	}
+
+	// 6. macOS Retina 2x SoM scaling + logical coordinate restoration on secondary display.
+	origElems := []UIElement{
+		{Name: "Save", ControlType: "Button", X: 1600, Y: 100, Width: 80, Height: 30, CenterX: 1640, CenterY: 115, Enabled: true},
+	}
+	scaled, pOX, pOY, sx, sy := scaleDarwinSoMForRetina(origElems, 1512, 0, 1512, 982, 3024, 1964)
+	if sx != 2.0 || sy != 2.0 || pOX != 3024 || pOY != 0 || scaled[0].X != 3200 || scaled[0].Width != 160 {
+		t.Fatalf("unexpected Retina SoM scaling: pOX=%d pOY=%d sx=%v sy=%v scaled=%+v", pOX, pOY, sx, sy, scaled)
+	}
+	res := &ScreenCaptureResult{
+		ImageWidth:   756,
+		ImageHeight:  491,
+		OriginX:      pOX,
+		OriginY:      pOY,
+		SourceWidth:  3024,
+		SourceHeight: 1964,
+		SoM:          []SoMElement{{ID: 1, Element: scaled[0]}},
+	}
+	restoreDarwinLogicalResult(res, 1512, 0, 1512, 982, origElems)
+	if res.OriginX != 1512 || res.SourceWidth != 1512 || res.ScaleX != 2.0 || res.SoM[0].Element.CenterX != 1640 {
+		t.Fatalf("unexpected restored logical result: %+v", res)
+	}
+}

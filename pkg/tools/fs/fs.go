@@ -19,8 +19,11 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/midhatn/harmony_mcp/internal/policy"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
+
+const maxEditFileBytes = 16 * 1024 * 1024
 
 // Register adds all filesystem tools to the MCP server.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
@@ -242,8 +245,13 @@ func registerWrite(srv *mcp.Server, deps tools.Dependencies) {
 			return out, err
 		}
 
+		perm := fs.FileMode(0o644)
+		if existing, statErr := os.Stat(absPath); statErr == nil && !existing.IsDir() {
+			perm = existing.Mode().Perm()
+		}
+
 		if in.Append {
-			f, err := os.OpenFile(absPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+			f, err := os.OpenFile(absPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, perm)
 			if err != nil {
 				return out, err
 			}
@@ -258,17 +266,47 @@ func registerWrite(srv *mcp.Server, deps tools.Dependencies) {
 			return fsWriteOutput{Path: absPath, BytesWritten: n}, nil
 		}
 
-		// Atomic write via temp file in the same directory.
-		tmp := absPath + fmt.Sprintf(".tmp-%d", time.Now().UnixNano())
-		if err := os.WriteFile(tmp, data, 0o644); err != nil {
-			return out, err
-		}
-		if err := os.Rename(tmp, absPath); err != nil {
-			_ = os.Remove(tmp)
+		if err := atomicWriteFile(absPath, data, perm); err != nil {
 			return out, err
 		}
 		return fsWriteOutput{Path: absPath, BytesWritten: len(data)}, nil
 	})
+}
+
+func atomicWriteFile(absPath string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(absPath)
+	tmpFile, err := os.CreateTemp(dir, ".harmony-fs-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpName)
+	}
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 type fsEditInput struct {
@@ -306,6 +344,16 @@ func registerEdit(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return out, err
 		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return out, err
+		}
+		if info.IsDir() {
+			return out, fmt.Errorf("%q is a directory", absPath)
+		}
+		if info.Size() > maxEditFileBytes {
+			return out, fmt.Errorf("file %q is %d bytes (exceeds %d-byte fs_edit limit)", absPath, info.Size(), maxEditFileBytes)
+		}
 		raw, err := os.ReadFile(absPath)
 		if err != nil {
 			return out, err
@@ -324,7 +372,7 @@ func registerEdit(srv *mcp.Server, deps tools.Dependencies) {
 			updated = strings.Replace(content, in.OldText, in.NewText, 1)
 			count = 1
 		}
-		if err := os.WriteFile(absPath, []byte(updated), 0o644); err != nil {
+		if err := atomicWriteFile(absPath, []byte(updated), info.Mode().Perm()); err != nil {
 			return out, err
 		}
 		return fsEditOutput{Path: absPath, Replacements: count}, nil
@@ -397,6 +445,12 @@ func registerList(srv *mcp.Server, deps tools.Dependencies) {
 				return nil // skip unreadable entries
 			}
 			if p == root {
+				return nil
+			}
+			if pErr := deps.Policy.CheckPath(p, false); pErr != nil {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			rel, _ := filepath.Rel(root, p)
@@ -511,6 +565,14 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 			if err != nil {
 				return nil
 			}
+			if p != root {
+				if pErr := deps.Policy.CheckPath(p, false); pErr != nil {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
 			if d.IsDir() {
 				if skipDirs[d.Name()] {
 					return filepath.SkipDir
@@ -557,10 +619,7 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 						hitLimit = true
 						break
 					}
-					snip := line
-					if len(snip) > 200 {
-						snip = snip[:200] + "..."
-					}
+					snip := policy.TruncateUTF8Bytes(line, 200, "...")
 					out.Matches = append(out.Matches, searchMatch{Path: p, Line: lineNo, Snippet: snip})
 				}
 			}
@@ -638,6 +697,14 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			if err := deps.Policy.CheckPath(absDst, true); err != nil {
 				return fsManageOutput{}, err
 			}
+			if srcInfo, lErr := os.Lstat(absSrc); lErr == nil && srcInfo.IsDir() {
+				if isSameOrSubpath(absSrc, absDst) {
+					return fsManageOutput{}, errors.New("cannot move directory into itself")
+				}
+				if err := checkTreePolicy(deps.Policy, absSrc, true); err != nil {
+					return fsManageOutput{}, err
+				}
+			}
 			if err := os.MkdirAll(filepath.Dir(absDst), 0o755); err != nil {
 				return fsManageOutput{}, err
 			}
@@ -660,7 +727,7 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			if err := deps.Policy.CheckPath(absDst, true); err != nil {
 				return fsManageOutput{}, err
 			}
-			if err := copyPath(absSrc, absDst, in.Recursive); err != nil {
+			if err := copyPath(deps.Policy, absSrc, absDst, in.Recursive); err != nil {
 				return fsManageOutput{}, err
 			}
 			return fsManageOutput{Action: action, Path: absSrc, Dest: absDst, Status: "copied"}, nil
@@ -668,6 +735,25 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 		case "delete":
 			if err := deps.Policy.CheckPath(absSrc, true); err != nil {
 				return fsManageOutput{}, err
+			}
+			info, err := os.Lstat(absSrc)
+			if err != nil {
+				return fsManageOutput{}, err
+			}
+			if info.IsDir() {
+				if !in.Recursive {
+					entries, rErr := os.ReadDir(absSrc)
+					if rErr != nil {
+						return fsManageOutput{}, rErr
+					}
+					if len(entries) > 0 {
+						return fsManageOutput{}, errors.New("directory is not empty; set recursive=true to delete non-empty directories")
+					}
+				} else {
+					if err := checkTreePolicy(deps.Policy, absSrc, true); err != nil {
+						return fsManageOutput{}, err
+					}
+				}
 			}
 			useRecycle := runtime.GOOS == "windows"
 			if in.UseRecycleBin != nil {
@@ -696,7 +782,66 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 	})
 }
 
-func copyPath(src, dst string, recursive bool) error {
+func checkTreePolicy(pol *policy.Engine, root string, write bool) error {
+	if pol == nil {
+		return nil
+	}
+	return filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return pol.CheckPath(p, write)
+	})
+}
+
+func evalPathForCompare(p string) string {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if res, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = filepath.Clean(res)
+	} else {
+		cur := abs
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+			if resParent, err := filepath.EvalSymlinks(cur); err == nil {
+				parts := make([]string, 0, 1+len(tail))
+				parts = append(parts, resParent)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				abs = filepath.Clean(filepath.Join(parts...))
+				break
+			}
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		abs = strings.ToLower(abs)
+	}
+	return abs
+}
+
+func isSameOrSubpath(src, dst string) bool {
+	s := evalPathForCompare(src)
+	d := evalPathForCompare(dst)
+	if s == d {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(s, sep) {
+		s += sep
+	}
+	return strings.HasPrefix(d, s)
+}
+
+func copyPath(pol *policy.Engine, src, dst string, recursive bool) error {
 	info, err := os.Stat(src)
 	if err != nil {
 		return err
@@ -707,12 +852,29 @@ func copyPath(src, dst string, recursive bool) error {
 	if !recursive {
 		return errors.New("source is a directory; set recursive=true to copy directories")
 	}
+	if isSameOrSubpath(src, dst) {
+		return errors.New("cannot copy directory into itself")
+	}
+	// Pre-validate every entry against policy before copying anything.
+	if err := checkTreePolicy(pol, src, false); err != nil {
+		return err
+	}
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
+		if pol != nil {
+			if err := pol.CheckPath(p, false); err != nil {
+				return err
+			}
+		}
 		rel, _ := filepath.Rel(src, p)
 		target := filepath.Join(dst, rel)
+		if pol != nil {
+			if err := pol.CheckPath(target, true); err != nil {
+				return err
+			}
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
@@ -725,6 +887,15 @@ func copyPath(src, dst string, recursive bool) error {
 }
 
 func copyFile(src, dst string, mode fs.FileMode) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if dstInfo, err := os.Stat(dst); err == nil {
+		if os.SameFile(srcInfo, dstInfo) {
+			return errors.New("source and destination refer to the same file")
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -733,7 +904,7 @@ func copyFile(src, dst string, mode fs.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode.Perm())
 	if err != nil {
 		return err
 	}

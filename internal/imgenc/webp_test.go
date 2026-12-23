@@ -792,3 +792,35 @@ func TestWebPLosslessFFmpegInterop(t *testing.T) {
 		})
 	}
 }
+
+func TestWebPLosslessUnpremultipliesRGBAAlpha(t *testing.T) {
+	// image.RGBA stores premultiplied alpha: straight (200, 100, 50, 128) is stored as ~(100, 50, 25, 128).
+	rgba := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	rgba.SetRGBA(0, 0, color.RGBA{R: 100, G: 50, B: 25, A: 128})
+	rgba.SetRGBA(1, 0, color.RGBA{R: 0, G: 0, B: 0, A: 0})
+	rgba.SetRGBA(0, 1, color.RGBA{R: 200, G: 100, B: 50, A: 255})
+	rgba.SetRGBA(1, 1, color.RGBA{R: 128, G: 64, B: 32, A: 128})
+
+	webpBytes, err := EncodeWebPLosslessBytes(rgba)
+	if err != nil {
+		t.Fatalf("EncodeWebPLosslessBytes(RGBA): %v", err)
+	}
+	decoded, err := decodeVP8LForTest(webpBytes)
+	if err != nil {
+		t.Fatalf("decodeVP8LForTest: %v", err)
+	}
+
+	p00 := decoded.NRGBAAt(0, 0)
+	// Straight R should be ~199..200 (not darkened to 100!).
+	if p00.A != 128 || p00.R < 198 || p00.R > 201 || p00.G < 99 || p00.G > 101 || p00.B < 49 || p00.B > 51 {
+		t.Fatalf("semi-transparent RGBA pixel was not un-premultiplied: got %+v, want ~{200 100 50 128}", p00)
+	}
+	p10 := decoded.NRGBAAt(1, 0)
+	if p10 != (color.NRGBA{R: 0, G: 0, B: 0, A: 0}) {
+		t.Fatalf("fully transparent pixel mismatch: got %+v", p10)
+	}
+	p01 := decoded.NRGBAAt(0, 1)
+	if p01 != (color.NRGBA{R: 200, G: 100, B: 50, A: 255}) {
+		t.Fatalf("opaque pixel mismatch: got %+v", p01)
+	}
+}

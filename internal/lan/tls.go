@@ -242,7 +242,7 @@ func EnsureSelfSignedCert(dir string, extraHosts []string) (tls.Certificate, str
 	if dir != "" {
 		certPath = filepath.Join(dir, "lan_tls.crt")
 		keyPath = filepath.Join(dir, "lan_tls.key")
-		if cert, ok := tryLoadValidCert(certPath, keyPath, lanIPs); ok {
+		if cert, ok := tryLoadValidCert(certPath, keyPath, lanIPs, dnsNames); ok {
 			fp, err := CertFingerprint(cert)
 			if err == nil {
 				return cert, fp, nil
@@ -296,10 +296,10 @@ func EnsureSelfSignedCert(dir string, extraHosts []string) (tls.Certificate, str
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return tls.Certificate{}, "", fmt.Errorf("create cert dir: %w", err)
 		}
-		if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		if err := atomicWritePEM(certPath, certPEM, 0o600); err != nil {
 			return tls.Certificate{}, "", fmt.Errorf("write cert: %w", err)
 		}
-		if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		if err := atomicWritePEM(keyPath, keyPEM, 0o600); err != nil {
 			return tls.Certificate{}, "", fmt.Errorf("write key: %w", err)
 		}
 	}
@@ -344,7 +344,40 @@ func collectCertDNSNames(extra []string) []string {
 	return out
 }
 
-func tryLoadValidCert(certPath, keyPath string, requiredIPs []net.IP) (tls.Certificate, bool) {
+func atomicWritePEM(targetPath string, data []byte, perm os.FileMode) error {
+	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".lan_tls-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+func tryLoadValidCert(certPath, keyPath string, requiredIPs []net.IP, requiredDNS []string) (tls.Certificate, bool) {
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil || len(cert.Certificate) == 0 {
 		return tls.Certificate{}, false
@@ -357,12 +390,21 @@ func tryLoadValidCert(certPath, keyPath string, requiredIPs []net.IP) (tls.Certi
 	if now.Before(leaf.NotBefore) || now.Add(7*24*time.Hour).After(leaf.NotAfter) {
 		return tls.Certificate{}, false
 	}
-	have := map[string]bool{}
+	haveIP := map[string]bool{}
 	for _, ip := range leaf.IPAddresses {
-		have[ip.String()] = true
+		haveIP[ip.String()] = true
 	}
 	for _, req := range requiredIPs {
-		if !have[req.String()] {
+		if !haveIP[req.String()] {
+			return tls.Certificate{}, false
+		}
+	}
+	haveDNS := map[string]bool{}
+	for _, dns := range leaf.DNSNames {
+		haveDNS[strings.ToLower(dns)] = true
+	}
+	for _, req := range requiredDNS {
+		if !haveDNS[strings.ToLower(req)] {
 			return tls.Certificate{}, false
 		}
 	}

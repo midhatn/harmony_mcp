@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,10 +62,20 @@ func Start(ctx context.Context, opts Options) (Tunnel, error) {
 
 type procTunnel struct {
 	provider  string
+	bin       string
 	publicURL string
 	cmd       *exec.Cmd
 	cancel    context.CancelFunc
+	waitDone  chan error
 	once      sync.Once
+}
+
+func watchCmdExit(cmd *exec.Cmd) chan error {
+	ch := make(chan error, 1)
+	go func() {
+		ch <- cmd.Wait()
+	}()
+	return ch
 }
 
 func (p *procTunnel) PublicURL() string { return p.publicURL }
@@ -71,15 +83,85 @@ func (p *procTunnel) Provider() string  { return p.provider }
 func (p *procTunnel) Close() error {
 	var err error
 	p.once.Do(func() {
+		// Gracefully signal the child first so tailscale/ngrok/cloudflared can tear down routes cleanly.
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Signal(os.Interrupt)
+		}
+		if p.waitDone != nil {
+			select {
+			case err = <-p.waitDone:
+			case <-time.After(1500 * time.Millisecond):
+				if p.cancel != nil {
+					p.cancel()
+				}
+				if p.cmd != nil && p.cmd.Process != nil {
+					_ = p.cmd.Process.Kill()
+				}
+				select {
+				case err = <-p.waitDone:
+				case <-time.After(2 * time.Second):
+				}
+			}
+		} else {
+			if p.cancel != nil {
+				p.cancel()
+			}
+			if p.cmd != nil && p.cmd.Process != nil {
+				_ = p.cmd.Process.Kill()
+				err = p.cmd.Wait()
+			}
+		}
 		if p.cancel != nil {
 			p.cancel()
 		}
-		if p.cmd != nil && p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
-			err = p.cmd.Wait()
+		// Explicitly tear down Tailscale Serve / Funnel daemon routes so none are left orphaned.
+		if p.bin != "" && (p.provider == "tailscale-serve" || p.provider == "tailscale") {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cleanCancel()
+			if p.provider == "tailscale-serve" {
+				_ = exec.CommandContext(cleanCtx, p.bin, "serve", "--https=443", "off").Run()
+			} else {
+				_ = exec.CommandContext(cleanCtx, p.bin, "funnel", "--https=443", "off").Run()
+			}
 		}
 	})
 	return err
+}
+
+// ngrokAddrMatches reports whether an ngrok inspector tunnel's config.addr targets localAddr.
+func ngrokAddrMatches(configAddr, localAddr string) bool {
+	ca := strings.TrimSpace(configAddr)
+	la := strings.TrimSpace(localAddr)
+	if ca == "" || la == "" {
+		return false
+	}
+	norm := func(raw string) (host, port string) {
+		s := raw
+		if !strings.Contains(s, "://") {
+			s = "http://" + s
+		}
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			h, p, err := net.SplitHostPort(u.Host)
+			if err == nil {
+				return strings.ToLower(strings.Trim(h, "[]")), p
+			}
+			return strings.ToLower(strings.Trim(u.Host, "[]")), ""
+		}
+		h, p, _ := net.SplitHostPort(raw)
+		return strings.ToLower(strings.Trim(h, "[]")), p
+	}
+	ch, cp := norm(ca)
+	lh, lp := norm(la)
+	if cp == "" || lp == "" || cp != lp {
+		return false
+	}
+	isLoopbackHost := func(h string) bool {
+		return h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1"
+	}
+	if isLoopbackHost(ch) && isLoopbackHost(lh) {
+		return true
+	}
+	return ch == lh
 }
 
 func findBinary(name string) (string, error) {
@@ -126,6 +208,7 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 		cancel()
 		return nil, fmt.Errorf("start ngrok: %w", err)
 	}
+	waitDone := watchCmdExit(cmd)
 
 	urlCh := make(chan string, 1)
 	errCh := make(chan string, 4)
@@ -180,11 +263,14 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 				var payload struct {
 					Tunnels []struct {
 						PublicURL string `json:"public_url"`
+						Config    struct {
+							Addr string `json:"addr"`
+						} `json:"config"`
 					} `json:"tunnels"`
 				}
 				if json.NewDecoder(resp.Body).Decode(&payload) == nil {
 					for _, t := range payload.Tunnels {
-						if strings.HasPrefix(t.PublicURL, "https://") {
+						if strings.HasPrefix(t.PublicURL, "https://") && ngrokAddrMatches(t.Config.Addr, opts.LocalAddr) {
 							select {
 							case urlCh <- strings.TrimRight(t.PublicURL, "/"):
 							default:
@@ -199,7 +285,7 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 		}
 	}()
 
-	pt := &procTunnel{provider: "ngrok", cmd: cmd, cancel: cancel}
+	pt := &procTunnel{provider: "ngrok", bin: bin, cmd: cmd, cancel: cancel, waitDone: waitDone}
 	select {
 	case pubURL := <-urlCh:
 		pt.publicURL = pubURL
@@ -207,6 +293,9 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 	case errMsg := <-errCh:
 		_ = pt.Close()
 		return nil, fmt.Errorf("ngrok failed: %s", errMsg)
+	case wErr := <-waitDone:
+		cancel()
+		return nil, fmt.Errorf("ngrok exited prematurely before tunnel became ready: %v", wErr)
 	case <-pollCtx.Done():
 		_ = pt.Close()
 		return nil, errors.New("timed out waiting for ngrok public HTTPS URL (have you run `ngrok config add-authtoken <token>`?)")
@@ -238,6 +327,7 @@ func startCloudflared(ctx context.Context, opts Options) (Tunnel, error) {
 		cancel()
 		return nil, fmt.Errorf("start cloudflared: %w", err)
 	}
+	waitDone := watchCmdExit(cmd)
 
 	var mu sync.Mutex
 	var discoveredURL string
@@ -272,7 +362,7 @@ func startCloudflared(ctx context.Context, opts Options) (Tunnel, error) {
 	go scan(stdout)
 	go scan(stderr)
 
-	pt := &procTunnel{provider: "cloudflared", cmd: cmd, cancel: cancel}
+	pt := &procTunnel{provider: "cloudflared", bin: bin, cmd: cmd, cancel: cancel, waitDone: waitDone}
 	waitCtx, waitCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer waitCancel()
 
@@ -280,6 +370,9 @@ func startCloudflared(ctx context.Context, opts Options) (Tunnel, error) {
 	case pubURL := <-readyCh:
 		pt.publicURL = pubURL
 		return pt, nil
+	case wErr := <-waitDone:
+		cancel()
+		return nil, fmt.Errorf("cloudflared exited prematurely before tunnel became ready: %v", wErr)
 	case <-waitCtx.Done():
 		_ = pt.Close()
 		return nil, errors.New("timed out waiting for cloudflared tunnel edge connection")
@@ -357,6 +450,7 @@ func startTailscaleServe(ctx context.Context, opts Options) (Tunnel, error) {
 		cancel()
 		return nil, fmt.Errorf("start tailscale serve: %w", err)
 	}
+	waitDone := watchCmdExit(cmd)
 
 	urlCh := make(chan string, 1)
 	errCh := make(chan string, 2)
@@ -381,7 +475,7 @@ func startTailscaleServe(ctx context.Context, opts Options) (Tunnel, error) {
 	go scan(stdout)
 	go scan(stderr)
 
-	pt := &procTunnel{provider: "tailscale-serve", cmd: cmd, cancel: cancel}
+	pt := &procTunnel{provider: "tailscale-serve", bin: bin, cmd: cmd, cancel: cancel, waitDone: waitDone}
 	waitCtx, waitCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer waitCancel()
 
@@ -406,6 +500,9 @@ func startTailscaleServe(ctx context.Context, opts Options) (Tunnel, error) {
 	case msg := <-errCh:
 		_ = pt.Close()
 		return nil, errors.New(msg)
+	case wErr := <-waitDone:
+		cancel()
+		return nil, fmt.Errorf("tailscale serve exited prematurely: %v", wErr)
 	case <-waitCtx.Done():
 		_ = pt.Close()
 		return nil, errors.New("timed out waiting for tailscale serve URL (ensure Tailscale is signed in and HTTPS certs are enabled on your tailnet)")
@@ -435,6 +532,7 @@ func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
 		cancel()
 		return nil, fmt.Errorf("start tailscale funnel: %w", err)
 	}
+	waitDone := watchCmdExit(cmd)
 
 	urlCh := make(chan string, 1)
 	errCh := make(chan string, 2)
@@ -459,7 +557,7 @@ func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
 	go scan(stdout)
 	go scan(stderr)
 
-	pt := &procTunnel{provider: "tailscale", cmd: cmd, cancel: cancel}
+	pt := &procTunnel{provider: "tailscale", bin: bin, cmd: cmd, cancel: cancel, waitDone: waitDone}
 	waitCtx, waitCancel := context.WithTimeout(ctx, 25*time.Second)
 	defer waitCancel()
 
@@ -470,6 +568,9 @@ func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
 	case msg := <-errCh:
 		_ = pt.Close()
 		return nil, errors.New(msg)
+	case wErr := <-waitDone:
+		cancel()
+		return nil, fmt.Errorf("tailscale funnel exited prematurely: %v", wErr)
 	case <-waitCtx.Done():
 		_ = pt.Close()
 		return nil, errors.New("timed out waiting for tailscale funnel URL (ensure Tailscale is signed in and Funnel is enabled)")

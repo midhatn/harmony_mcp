@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -288,5 +289,78 @@ func TestMobileVLMPerceptionSoMDedupZoomCompactAndProgress(t *testing.T) {
 	compactText := uiRes.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(compactText, `window="Mock IDE" count=2`) || !strings.Contains(compactText, `#1 Button "Run Tests" (id=btnRun) [280,124 160x48]`) {
 		t.Fatalf("unexpected compact ui_inspect output:\n%s", compactText)
+	}
+}
+
+func TestGUIScreenCaptureRegionBoundsSoMCacheAndUTF8Labels(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, _ := policy.New(cfg.Policy)
+	defer pol.Close()
+
+	mockPlat := newMockGUIPlatform()
+	mockPlat.elements = []platform.UIElement{
+		{Name: strings.Repeat("إعدادات_النظام_", 10), ControlType: "Button", X: 100, Y: 100, Width: 120, Height: 40, CenterX: 160, CenterY: 120, Enabled: true},
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test-gui-sec", Version: "1.0.0"}, nil)
+	Register(srv, tools.Dependencies{Policy: pol, Platform: mockPlat, Transport: "http", Registry: tools.NewRegistry()})
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	_, _ = srv.Connect(ctx, st, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	sess, _ := client.Connect(ctx, ct, nil)
+	defer sess.Close()
+
+	// 1. Unbounded region_w / region_h must be rejected to prevent heap OOM!
+	oomRes, oomErr := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "screen_capture",
+		Arguments: map[string]any{"region_w": 100000, "region_h": 100000},
+	})
+	if oomErr == nil && (oomRes == nil || !oomRes.IsError) {
+		t.Fatalf("expected 100000x100000 capture region rejected")
+	}
+
+	// 2. Call 1: screen_capture(som=false), Call 2: screen_capture(som=true, skip_if_unchanged=true)
+	//    must NOT return unchanged with a missing SoM snapshot; it must draw & cache SoM so ui_click(som_id=1) works!
+	r1, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "screen_capture",
+		Arguments: map[string]any{"som": false, "target_tokens": 112},
+	})
+	if err != nil || r1.IsError {
+		t.Fatalf("capture som=false failed: err=%v res=%+v", err, r1)
+	}
+	r2, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "screen_capture",
+		Arguments: map[string]any{"som": true, "skip_if_unchanged": true, "target_tokens": 112, "compact": true},
+	})
+	if err != nil || r2.IsError {
+		t.Fatalf("capture som=true skip_if_unchanged failed: err=%v res=%+v", err, r2)
+	}
+	if len(r2.Content) != 2 {
+		t.Fatalf("expected full SoM capture (image + legend) when prior capture had som=false, got %d content items", len(r2.Content))
+	}
+	legend := r2.Content[1].(*mcp.TextContent).Text
+	if !utf8.ValidString(legend) {
+		t.Fatalf("formatCompactCaptureLegend produced invalid UTF-8: %q", legend)
+	}
+	if clickRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "ui_click",
+		Arguments: map[string]any{"som_id": 1},
+	}); err != nil || clickRes.IsError {
+		t.Fatalf("ui_click(som_id=1) failed after som=false -> som=true capture: err=%v res=%+v", err, clickRes)
+	}
+
+	// 3. Compact UI inspect truncates Arabic labels without invalid UTF-8.
+	uiRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "ui_inspect",
+		Arguments: map[string]any{"format": "compact"},
+	})
+	if err != nil || uiRes.IsError {
+		t.Fatalf("ui_inspect failed: err=%v res=%+v", err, uiRes)
+	}
+	if !utf8.ValidString(uiRes.Content[0].(*mcp.TextContent).Text) {
+		t.Fatalf("formatCompactUIElements produced invalid UTF-8")
 	}
 }

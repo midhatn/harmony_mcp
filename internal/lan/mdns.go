@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -115,6 +116,8 @@ func (a *MDNSAdvertiser) serveLoop(ctx context.Context, announcePkt []byte) {
 			_ = conn.Close()
 		}()
 		buf := make([]byte, 4096)
+		var lastMulticast time.Time
+		lastUnicast := make(map[string]time.Time)
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			n, src, err := conn.ReadFromUDP(buf)
@@ -125,15 +128,32 @@ func (a *MDNSAdvertiser) serveLoop(ctx context.Context, announcePkt []byte) {
 				select {
 				case <-ticker.C:
 					_ = sendMDNSMulticast(announcePkt)
+					lastMulticast = time.Now()
 				default:
 				}
 				continue
 			}
 			if n >= 12 && MatchesQuery(buf[:n], a.opts) {
-				// Reply both to multicast group (standard mDNS) and unicast if non-5353 legacy query.
-				_ = sendMDNSMulticast(announcePkt)
-				if src != nil && src.Port != 5353 {
-					_, _ = conn.WriteToUDP(announcePkt, src)
+				now := time.Now()
+				// RFC 6762 Section 6: at least 1s between multicast responses to prevent amplification.
+				if now.Sub(lastMulticast) >= time.Second {
+					_ = sendMDNSMulticast(announcePkt)
+					lastMulticast = now
+				}
+				// Rate-limit legacy unicast replies per LAN source IP (1s interval) and reject non-LAN sources.
+				if src != nil && src.Port != 5353 && IsPrivateOrTailnetIP(src.IP) {
+					key := src.IP.String()
+					if now.Sub(lastUnicast[key]) >= time.Second {
+						if len(lastUnicast) > 256 {
+							for k, ts := range lastUnicast {
+								if now.Sub(ts) > 10*time.Second {
+									delete(lastUnicast, k)
+								}
+							}
+						}
+						lastUnicast[key] = now
+						_, _ = conn.WriteToUDP(announcePkt, src)
+					}
 				}
 			}
 		}
@@ -285,14 +305,23 @@ func writeRR(buf *bytes.Buffer, name string, rrType, rrClass uint16, ttl uint32,
 	buf.Write(rdata)
 }
 
+func truncateUTF8MaxBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func encodeDNSName(fqdn string) []byte {
 	var b bytes.Buffer
 	trimmed := strings.TrimSuffix(fqdn, ".")
 	if trimmed != "" {
 		for _, lbl := range strings.Split(trimmed, ".") {
-			if len(lbl) > 63 {
-				lbl = lbl[:63]
-			}
+			lbl = truncateUTF8MaxBytes(lbl, 63)
 			b.WriteByte(byte(len(lbl)))
 			b.WriteString(lbl)
 		}
@@ -307,9 +336,7 @@ func encodeTXTRecords(entries []string) []byte {
 	}
 	var b bytes.Buffer
 	for _, entry := range entries {
-		if len(entry) > 255 {
-			entry = entry[:255]
-		}
+		entry = truncateUTF8MaxBytes(entry, 255)
 		b.WriteByte(byte(len(entry)))
 		b.WriteString(entry)
 	}

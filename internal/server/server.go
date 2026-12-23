@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/auth"
+	"github.com/midhatn/harmony_mcp/internal/config"
 	"github.com/midhatn/harmony_mcp/internal/hub"
 	"github.com/midhatn/harmony_mcp/internal/lan"
 	"github.com/midhatn/harmony_mcp/internal/policy"
@@ -119,8 +123,15 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		opts.Events = NewEventBroker()
 	}
 
-	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery + POST /oauth/pair.
-	authSrv.RegisterRoutes(mux)
+	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery + POST /oauth/pair (with strict Host allowlist).
+	hostGuard := func(next http.Handler) http.Handler {
+		return allowedHostMiddleware(authSrv, opts, next)
+	}
+	authSrv.RegisterRoutesWithMiddleware(mux, hostGuard)
+
+	// Per-router random CSRF token for local loopback /ui admin POST routes.
+	csrfToken := generateDashboardCSRFToken()
+	renderedDashboardHTML := strings.Replace(localDashboardHTML, "__HARMONY_CSRF_TOKEN__", csrfToken, 1)
 
 	// 2. Streamable HTTP MCP endpoint protected by OAuth 2.1 Bearer verification + strict Host allowlist.
 	mcpHandler := mcp.NewStreamableHTTPHandler(
@@ -147,6 +158,10 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 	mux.Handle("/api/v1/control", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if pol != nil && pol.Profile() == config.ProfileReadOnly {
+			http.Error(w, "forbidden: control actions are disabled in readonly profile", http.StatusForbidden)
 			return
 		}
 		var req struct {
@@ -178,14 +193,11 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 				"paused": pol.Paused(),
 			})
 		case "resume":
-			pol.SetPaused(false)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status": "ok",
-				"action": "resume",
-				"paused": pol.Paused(),
-			})
+			// Remote Bearer clients must NEVER be able to disarm the host Emergency Kill-Switch.
+			http.Error(w, "forbidden: remote clients cannot disarm the host kill-switch; resume from the local dashboard or system tray", http.StatusForbidden)
+			return
 		default:
-			http.Error(w, "unsupported action: must be cancel_all, pause, or resume", http.StatusBadRequest)
+			http.Error(w, "unsupported action: must be cancel_all or pause", http.StatusBadRequest)
 		}
 	}))))
 
@@ -221,7 +233,9 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 	// 6. Local-only admin dashboard, live QR SVG, and control APIs (strictly blocked outside loopback).
 	mux.Handle("/ui", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(localDashboardHTML))
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Frame-Options", "DENY")
+		_, _ = w.Write([]byte(renderedDashboardHTML))
 	})))
 
 	mux.Handle("/api/qr.svg", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +290,7 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		})
 	})))
 
-	mux.Handle("/api/pause", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/api/pause", localDashboardWriteGuard(csrfToken, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -284,7 +298,7 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		var req struct {
 			Paused bool `json:"paused"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
@@ -293,7 +307,7 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		_ = json.NewEncoder(w).Encode(map[string]any{"paused": pol.Paused()})
 	})))
 
-	mux.Handle("/api/cancel", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/api/cancel", localDashboardWriteGuard(csrfToken, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -307,7 +321,7 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		_ = json.NewEncoder(w).Encode(map[string]any{"cancelled_jobs": cancelled})
 	})))
 
-	mux.Handle("/api/revoke", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/api/revoke", localDashboardWriteGuard(csrfToken, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -458,6 +472,67 @@ func loopbackOnly(next http.Handler) http.Handler {
 	})
 }
 
+func generateDashboardCSRFToken() string {
+	var b [32]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// localDashboardWriteGuard protects state-changing local dashboard admin routes
+// (/api/pause, /api/cancel, /api/revoke) against cross-origin browser CSRF.
+func localDashboardWriteGuard(csrfToken string, requireJSON bool, next http.Handler) http.Handler {
+	return loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+			http.Error(w, "forbidden: cross-site request blocked", http.StatusForbidden)
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isSameLoopbackOrigin(origin, r) {
+				http.Error(w, "forbidden: cross-origin request blocked", http.StatusForbidden)
+				return
+			}
+		}
+		if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+			if !isSameLoopbackOrigin(ref, r) {
+				http.Error(w, "forbidden: cross-origin referer blocked", http.StatusForbidden)
+				return
+			}
+		}
+		tok := strings.TrimSpace(r.Header.Get("X-Harmony-Dashboard-Token"))
+		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(csrfToken)) != 1 {
+			http.Error(w, "forbidden: missing or invalid dashboard CSRF token", http.StatusForbidden)
+			return
+		}
+		if requireJSON {
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if !strings.HasPrefix(ct, "application/json") {
+				http.Error(w, "forbidden: Content-Type must be application/json", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	}))
+}
+
+func isSameLoopbackOrigin(rawURL string, r *http.Request) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	wantScheme := "http"
+	if r.TLS != nil {
+		wantScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, wantScheme) {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
 func isDirectLoopback(r *http.Request) bool {
 	if r.Header.Get("X-Forwarded-For") != "" ||
 		r.Header.Get("X-Forwarded-Host") != "" ||
@@ -487,6 +562,7 @@ const localDashboardHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="harmony-csrf" content="__HARMONY_CSRF_TOKEN__">
 <title>Harmony MCP</title>
 <style>
   :root {
@@ -753,17 +829,19 @@ async function refresh() {
   } catch (e) {}
 }
 
+const csrfToken = (document.querySelector('meta[name="harmony-csrf"]') || {}).content || '';
+
 async function togglePause() {
-  await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ paused: !paused }) });
+  await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json', 'X-Harmony-Dashboard-Token': csrfToken}, body: JSON.stringify({ paused: !paused }) });
   refresh();
 }
 async function cancelAll() {
-  await fetch('/api/cancel', { method: 'POST' });
+  await fetch('/api/cancel', { method: 'POST', headers: {'X-Harmony-Dashboard-Token': csrfToken} });
   refresh();
 }
 async function revokeAll() {
   if (!confirm('Revoke all paired clients and tokens?')) return;
-  await fetch('/api/revoke', { method: 'POST' });
+  await fetch('/api/revoke', { method: 'POST', headers: {'X-Harmony-Dashboard-Token': csrfToken} });
   refresh();
 }
 refresh();

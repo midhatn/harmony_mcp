@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -138,10 +139,20 @@ func (h HubServerConfig) Lazy() bool {
 
 // HubConfig configures the embedded universal stdio MCP Hub.
 type HubConfig struct {
-	Enabled         bool                       `yaml:"enabled"`
+	Enabled         *bool                      `yaml:"enabled"`
 	ConfigFiles     []string                   `yaml:"config_files"`
 	IdleShutdownSec int                        `yaml:"idle_shutdown_sec"`
 	Servers         map[string]HubServerConfig `yaml:"servers"`
+}
+
+// IsEnabled reports whether the embedded Hub is enabled.
+// If hub.enabled is explicitly set in config, that value is honored (even when false);
+// otherwise Hub auto-enables when servers or config_files are configured.
+func (h HubConfig) IsEnabled() bool {
+	if h.Enabled != nil {
+		return *h.Enabled
+	}
+	return len(h.Servers) > 0 || len(h.ConfigFiles) > 0
 }
 
 // DataDir returns the default application data directory (e.g. %LOCALAPPDATA%\harmony-mcp).
@@ -276,6 +287,14 @@ func firstEnv(keys ...string) string {
 	return ""
 }
 
+func parseBoolEnv(v string) (bool, bool) {
+	b, err := strconv.ParseBool(strings.ToLower(strings.TrimSpace(v)))
+	if err != nil {
+		return false, false
+	}
+	return b, true
+}
+
 func (c *Config) applyEnvOverrides() {
 	if v := firstEnv("HARMONY_MCP_HOST", "GEMINI_PC_MCP_HOST"); v != "" {
 		c.Server.Host = v
@@ -291,14 +310,20 @@ func (c *Config) applyEnvOverrides() {
 	if v := firstEnv("HARMONY_MCP_HANDLE"); v != "" {
 		c.Server.Handle = v
 	}
-	if v := firstEnv("HARMONY_MCP_LAN"); v == "1" || strings.EqualFold(v, "true") {
-		c.Server.LAN = true
+	if v := firstEnv("HARMONY_MCP_LAN"); v != "" {
+		if b, ok := parseBoolEnv(v); ok {
+			c.Server.LAN = b
+		}
 	}
-	if v := firstEnv("HARMONY_MCP_TLS"); v == "1" || strings.EqualFold(v, "true") {
-		c.Server.TLS = true
+	if v := firstEnv("HARMONY_MCP_TLS"); v != "" {
+		if b, ok := parseBoolEnv(v); ok {
+			c.Server.TLS = b
+		}
 	}
-	if v := firstEnv("HARMONY_MCP_HEADLESS"); v == "1" || strings.EqualFold(v, "true") {
-		c.Server.Headless = true
+	if v := firstEnv("HARMONY_MCP_HEADLESS"); v != "" {
+		if b, ok := parseBoolEnv(v); ok {
+			c.Server.Headless = b
+		}
 	}
 	if v := firstEnv("HARMONY_MCP_TUNNEL", "GEMINI_PC_MCP_TUNNEL"); v != "" {
 		c.Tunnel.Provider = v
@@ -372,8 +397,9 @@ func (c *Config) applyDefaults() {
 	if c.Hub.IdleShutdownSec == 0 {
 		c.Hub.IdleShutdownSec = 300
 	}
-	if len(c.Hub.Servers) > 0 || len(c.Hub.ConfigFiles) > 0 {
-		c.Hub.Enabled = true
+	if c.Hub.Enabled == nil && (len(c.Hub.Servers) > 0 || len(c.Hub.ConfigFiles) > 0) {
+		t := true
+		c.Hub.Enabled = &t
 	}
 }
 
@@ -440,7 +466,7 @@ func (c *Config) RefreshTokenDuration() (time.Duration, error) {
 	return d, nil
 }
 
-// ListenAddr returns host:port.
+// ListenAddr returns IPv4/IPv6-safe host:port (e.g. "127.0.0.1:8765" or "[::1]:8765").
 func (c *Config) ListenAddr() string {
-	return fmt.Sprintf("%s:%d", c.Server.Host, c.Server.Port)
+	return net.JoinHostPort(c.Server.Host, strconv.Itoa(c.Server.Port))
 }

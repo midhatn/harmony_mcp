@@ -5,15 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/config"
@@ -46,19 +50,21 @@ type managedServer struct {
 	name string
 	cfg  config.HubServerConfig
 
-	mu         sync.Mutex
-	client     *mcp.Client
-	session    *mcp.ClientSession
-	tools      []*mcp.Tool
-	toolMap    map[string]*mcp.Tool
-	indexed    bool
-	running    bool
-	lastUsed   time.Time
-	spawnCount int
-	lastError  string
+	mu          sync.Mutex
+	client      *mcp.Client
+	session     *mcp.ClientSession
+	tools       []*mcp.Tool
+	toolMap     map[string]*mcp.Tool
+	indexed     bool
+	running     bool
+	activeCalls int
+	lastUsed    time.Time
+	spawnCount  int
+	lastError   string
 
-	proxyMu      sync.Mutex
-	proxyHandler http.Handler
+	proxyMu         sync.Mutex
+	proxyHandler    http.Handler
+	proxyCacheStamp string
 }
 
 // Options configures the embedded stdio MCP Hub Manager.
@@ -151,6 +157,9 @@ func (m *Manager) WarmEager(ctx context.Context) {
 	if m == nil {
 		return
 	}
+	if m.pol != nil && m.pol.Paused() {
+		return
+	}
 	m.mu.RLock()
 	list := make([]*managedServer, 0, len(m.servers))
 	for _, ms := range m.servers {
@@ -160,6 +169,9 @@ func (m *Manager) WarmEager(ctx context.Context) {
 	}
 	m.mu.RUnlock()
 	for _, ms := range list {
+		if m.pol != nil && !m.pol.ToolAllowed("hub:"+ms.name, true) {
+			continue
+		}
 		go func(s *managedServer) {
 			_, _ = m.ensureConnected(ctx, s)
 		}(ms)
@@ -226,7 +238,7 @@ func (m *Manager) ReapIdle(now time.Time) int {
 	reaped := 0
 	for _, ms := range list {
 		ms.mu.Lock()
-		if ms.running && ms.session != nil && now.Sub(ms.lastUsed) >= m.idleTimeout {
+		if ms.running && ms.session != nil && ms.activeCalls == 0 && now.Sub(ms.lastUsed) >= m.idleTimeout {
 			_ = ms.session.Close()
 			ms.session = nil
 			ms.running = false
@@ -347,6 +359,11 @@ func (m *Manager) ListServerTools(ctx context.Context, serverName string) ([]*mc
 	if !ok {
 		return nil, fmt.Errorf("unknown hub server %q", serverName)
 	}
+	if m.pol != nil {
+		if err := m.pol.PreCheckTool("hub:" + ms.name); err != nil {
+			return nil, err
+		}
+	}
 	ms.mu.Lock()
 	if ms.indexed {
 		out := append([]*mcp.Tool(nil), ms.tools...)
@@ -366,6 +383,11 @@ func (m *Manager) ListServerTools(ctx context.Context, serverName string) ([]*mc
 // SearchTools searches tools across configured Hub servers (optionally scoped to serverFilter)
 // and returns compact matches suitable for mobile LLM tool selection.
 func (m *Manager) SearchTools(ctx context.Context, query, serverFilter string, limit int) ([]ToolMatch, error) {
+	if m.pol != nil {
+		if m.pol.Paused() {
+			return nil, policy.ErrPaused
+		}
+	}
 	if limit <= 0 {
 		limit = 12
 	}
@@ -465,7 +487,34 @@ func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arg
 		argsSummary = string(b)
 	}
 
-	// Ensure server is connected & tool metadata is indexed before policy check so we know ReadOnlyHint.
+	// Enforce kill-switch, disabled server/tool rules, and rate limit BEFORE spawning any subprocess.
+	if m.pol != nil {
+		if err := m.pol.PreCheckTool("hub:"+ms.name, auditTool); err != nil {
+			m.recordAudit(clientID, auditTool, argsSummary, start, err)
+			return nil, err
+		}
+		// If tool metadata is already indexed, perform the full policy check before ensureConnected
+		// so readonly-disallowed tools never respawn a reaped server.
+		ms.mu.Lock()
+		indexed := ms.indexed
+		cachedTool := ms.toolMap[toolName]
+		ms.mu.Unlock()
+		if indexed {
+			if cachedTool == nil {
+				err := fmt.Errorf("tool %q not found or blocked on hub server %q", toolName, ms.name)
+				m.recordAudit(clientID, auditTool, argsSummary, start, err)
+				return nil, err
+			}
+			cachedReadOnly := cachedTool.Annotations != nil && cachedTool.Annotations.ReadOnlyHint
+			if !m.pol.ToolAllowed(auditTool, cachedReadOnly) {
+				err := fmt.Errorf("%w: %s", policy.ErrToolDenied, auditTool)
+				m.recordAudit(clientID, auditTool, argsSummary, start, err)
+				return nil, err
+			}
+		}
+	}
+
+	// Ensure server is connected & tool metadata is indexed so we know ReadOnlyHint.
 	session, err := m.ensureConnected(ctx, ms)
 	if err != nil {
 		m.recordAudit(clientID, auditTool, argsSummary, start, err)
@@ -503,12 +552,26 @@ func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arg
 	if args == nil {
 		args = map[string]any{}
 	}
+
+	ms.mu.Lock()
+	ms.activeCalls++
+	ms.lastUsed = time.Now()
+	ms.mu.Unlock()
+	defer func() {
+		ms.mu.Lock()
+		ms.activeCalls--
+		ms.lastUsed = time.Now()
+		ms.mu.Unlock()
+	}()
+
 	res, err := session.CallTool(callCtx, &mcp.CallToolParams{
 		Name:      toolName,
 		Arguments: args,
 	})
-	if err != nil && callCtx.Err() == nil {
-		// Downstream subprocess may have exited unexpectedly; mark disconnected and retry once.
+	// Only tear down the session on genuine transport disconnects (never on JSON-RPC application
+	// errors), and only automatically retry read-only tools so non-idempotent mutations are never
+	// double-executed.
+	if err != nil && callCtx.Err() == nil && isTransportDisconnect(err) {
 		ms.mu.Lock()
 		if ms.session == session {
 			_ = ms.session.Close()
@@ -517,20 +580,42 @@ func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arg
 		}
 		ms.mu.Unlock()
 
-		if retrySess, rErr := m.ensureConnected(callCtx, ms); rErr == nil {
-			res, err = retrySess.CallTool(callCtx, &mcp.CallToolParams{
-				Name:      toolName,
-				Arguments: args,
-			})
+		if readOnly {
+			if retrySess, rErr := m.ensureConnected(callCtx, ms); rErr == nil {
+				res, err = retrySess.CallTool(callCtx, &mcp.CallToolParams{
+					Name:      toolName,
+					Arguments: args,
+				})
+			}
 		}
 	}
 
-	ms.mu.Lock()
-	ms.lastUsed = time.Now()
-	ms.mu.Unlock()
-
 	m.recordAudit(clientID, auditTool, argsSummary, start, err)
 	return res, err
+}
+
+func isTransportDisconnect(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *jsonrpc.Error
+	if errors.As(err, &rpcErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, os.ErrClosed) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "client is closing") ||
+		strings.Contains(msg, "connection closed") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "eof")
 }
 
 func (m *Manager) recordAudit(clientID, toolName, argsSummary string, start time.Time, err error) {
@@ -553,7 +638,14 @@ func (m *Manager) recordAudit(clientID, toolName, argsSummary string, start time
 
 func filterTools(all []*mcp.Tool, f config.HubToolFilter) []*mcp.Tool {
 	mode := strings.ToLower(strings.TrimSpace(f.Mode))
-	if mode == "" || len(f.List) == 0 {
+	if mode == "" {
+		return append([]*mcp.Tool(nil), all...)
+	}
+	// Fail CLOSED when allowlist mode is explicitly configured with an empty list.
+	if mode == "allow" && len(f.List) == 0 {
+		return nil
+	}
+	if mode == "block" && len(f.List) == 0 {
 		return append([]*mcp.Tool(nil), all...)
 	}
 	set := make(map[string]bool, len(f.List))
@@ -595,8 +687,12 @@ func scoreToolMatch(serverName string, tl *mcp.Tool, terms []string) int {
 
 func truncateDesc(s string, maxLen int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if maxLen <= 0 || len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }

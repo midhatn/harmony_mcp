@@ -9,20 +9,59 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midhatn/harmony_mcp/internal/platform"
+	"github.com/midhatn/harmony_mcp/internal/policy"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
+const (
+	maxSpillDiskBytes = 16 * 1024 * 1024 // hard 16 MiB cap per spill file
+	maxRetainedSpills = 16               // bounded retention to avoid /tmp exhaustion
+)
+
+var (
+	spillMu    sync.Mutex
+	spillFiles []string
+)
+
+func registerSpillFile(path string) {
+	if path == "" {
+		return
+	}
+	spillMu.Lock()
+	spillFiles = append(spillFiles, path)
+	for len(spillFiles) > maxRetainedSpills {
+		old := spillFiles[0]
+		spillFiles = spillFiles[1:]
+		_ = os.Remove(old)
+	}
+	spillMu.Unlock()
+}
+
+// CleanupSpillFiles removes temporary spill log files created by truncated shell commands.
+func CleanupSpillFiles() {
+	spillMu.Lock()
+	paths := append([]string(nil), spillFiles...)
+	spillFiles = nil
+	spillMu.Unlock()
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+}
+
 // Register adds shell, interactive session, and process management tools to the MCP server.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
+	if deps.Tracker != nil {
+		deps.Tracker.RegisterCleanup(CleanupSpillFiles)
+	}
 	registerShellExec(srv, deps)
 	registerInteractiveSessions(srv, deps)
 	registerProcessList(srv, deps)
@@ -38,13 +77,14 @@ type shellExecInput struct {
 }
 
 type shellExecOutput struct {
-	ExitCode      int    `json:"exit_code"`
-	Stdout        string `json:"stdout"`
-	Stderr        string `json:"stderr"`
-	TimedOut      bool   `json:"timed_out"`
-	Truncated     bool   `json:"truncated,omitempty"`
-	FullOutputLog string `json:"full_output_log,omitempty"`
-	DurationMs    int64  `json:"duration_ms"`
+	ExitCode        int    `json:"exit_code"`
+	Stdout          string `json:"stdout"`
+	Stderr          string `json:"stderr"`
+	TimedOut        bool   `json:"timed_out"`
+	Truncated       bool   `json:"truncated,omitempty"`
+	FullOutputLog   string `json:"full_output_log,omitempty"`
+	StderrOutputLog string `json:"stderr_output_log,omitempty"`
+	DurationMs      int64  `json:"duration_ms"`
 }
 
 func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
@@ -65,6 +105,9 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			return out, errors.New("command is required")
 		}
 		if err := deps.Policy.CheckCommand(in.Command); err != nil {
+			return out, err
+		}
+		if err := deps.Policy.CheckEnv(in.Env); err != nil {
 			return out, err
 		}
 		if in.Cwd != "" {
@@ -128,19 +171,21 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			}
 		}()
 
-		var stdoutBuf, stderrBuf bytes.Buffer
+		maxBytes := deps.Policy.Config().MaxOutputBytes
+		stdoutCap := newBoundedStream(maxBytes, "stdout")
+		stderrCap := newBoundedStream(max(maxBytes/2, 1024), "stderr")
 		var tailMu sync.Mutex
 		var lastLine string
 		var lineCount int
 
 		tools.ReportProgress(ctx, 0, 0, "Started: "+summarizeCommand(in.Command))
 
-		pump := func(r io.Reader, dst *bytes.Buffer) {
+		pump := func(r io.Reader, dst *boundedStream) {
 			br := bufio.NewReaderSize(r, 8192)
 			for {
 				chunk, readErr := br.ReadString('\n')
 				if len(chunk) > 0 {
-					dst.WriteString(chunk)
+					dst.Write([]byte(chunk))
 					clean := cleanProgressLine(chunk)
 					if clean != "" {
 						tailMu.Lock()
@@ -159,11 +204,11 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		pumpWG.Add(2)
 		go func() {
 			defer pumpWG.Done()
-			pump(stdoutPipe, &stdoutBuf)
+			pump(stdoutPipe, stdoutCap)
 		}()
 		go func() {
 			defer pumpWG.Done()
-			pump(stderrPipe, &stderrBuf)
+			pump(stderrPipe, stderrCap)
 		}()
 
 		// Periodic live progress reporter over MCP notifications/progress.
@@ -208,36 +253,213 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			out.TimedOut = true
 			out.ExitCode = -1
 		} else if errors.Is(execCtx.Err(), context.Canceled) {
+			stdoutCap.Close()
+			stderrCap.Close()
 			return out, context.Canceled
 		} else if waitErr != nil {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) {
 				out.ExitCode = exitErr.ExitCode()
 			} else {
+				stdoutCap.Close()
+				stderrCap.Close()
 				return out, fmt.Errorf("shell %q failed: %w", bin, waitErr)
 			}
 		}
 
-		maxBytes := deps.Policy.Config().MaxOutputBytes
-		stdoutStr, trunc1, log1 := truncateOutput(stdoutBuf.String(), maxBytes, "stdout")
-		stderrStr, trunc2, log2 := truncateOutput(stderrBuf.String(), maxBytes/2, "stderr")
+		stdoutStr, trunc1, log1 := stdoutCap.Finalize()
+		stderrStr, trunc2, log2 := stderrCap.Finalize()
 		out.Stdout = stdoutStr
 		out.Stderr = stderrStr
 		out.Truncated = trunc1 || trunc2
 		if log1 != "" {
 			out.FullOutputLog = log1
-		} else if log2 != "" {
-			out.FullOutputLog = log2
+		}
+		if log2 != "" {
+			if out.FullOutputLog == "" {
+				out.FullOutputLog = log2
+			}
+			out.StderrOutputLog = log2
 		}
 
 		return out, nil
 	})
 }
 
+// boundedStream captures command output in bounded RAM (at most maxBytes head + maxBytes/3 tail),
+// spilling overflow up to maxSpillDiskBytes to a secure O_EXCL temp file so runaway commands
+// cannot OOM the daemon or fill /tmp.
+type boundedStream struct {
+	maxBytes    int
+	headCap     int
+	tailCap     int
+	label       string
+	buf         bytes.Buffer // holds up to maxBytes before truncation starts
+	truncated   bool
+	head        []byte
+	tail        []byte
+	totalBytes  int64
+	spillFile   *os.File
+	spillPath   string
+	spillBytes  int64
+	spillClosed bool
+}
+
+func newBoundedStream(maxBytes int, label string) *boundedStream {
+	if maxBytes <= 0 {
+		maxBytes = 32768
+	}
+	headCap := maxBytes * 2 / 3
+	tailCap := maxBytes - headCap
+	if headCap < 1 {
+		headCap = maxBytes
+		tailCap = 0
+	}
+	return &boundedStream{
+		maxBytes: maxBytes,
+		headCap:  headCap,
+		tailCap:  tailCap,
+		label:    label,
+	}
+}
+
+func (b *boundedStream) Write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	b.totalBytes += int64(len(p))
+
+	if !b.truncated {
+		if b.buf.Len()+len(p) <= b.maxBytes {
+			_, _ = b.buf.Write(p)
+			return
+		}
+		// Transition to bounded head+tail+spill mode once maxBytes is exceeded.
+		b.truncated = true
+		existing := append([]byte(nil), b.buf.Bytes()...)
+		b.buf.Reset()
+
+		// Save head snapshot.
+		if len(existing) >= b.headCap {
+			b.head = append([]byte(nil), existing[:b.headCap]...)
+		} else {
+			b.head = append([]byte(nil), existing...)
+			need := b.headCap - len(b.head)
+			take := min(need, len(p))
+			b.head = append(b.head, p[:take]...)
+		}
+
+		// Initialize rolling tail.
+		b.appendTail(existing)
+		b.appendTail(p)
+
+		// Open secure spill file (O_CREATE|O_EXCL, mode 0600) and flush existing+p up to cap.
+		if f, err := os.CreateTemp("", "harmony-mcp-"+b.label+"-*.log"); err == nil {
+			_ = f.Chmod(0o600)
+			b.spillFile = f
+			b.spillPath = f.Name()
+			registerSpillFile(b.spillPath)
+			b.writeSpill(existing)
+			b.writeSpill(p)
+		}
+		return
+	}
+
+	if len(b.head) < b.headCap {
+		need := b.headCap - len(b.head)
+		take := min(need, len(p))
+		b.head = append(b.head, p[:take]...)
+	}
+	b.appendTail(p)
+	b.writeSpill(p)
+}
+
+func (b *boundedStream) appendTail(p []byte) {
+	if b.tailCap <= 0 || len(p) == 0 {
+		return
+	}
+	if len(p) >= b.tailCap {
+		b.tail = append(b.tail[:0], p[len(p)-b.tailCap:]...)
+		return
+	}
+	overflow := len(b.tail) + len(p) - b.tailCap
+	if overflow > 0 {
+		copy(b.tail, b.tail[overflow:])
+		b.tail = b.tail[:len(b.tail)-overflow]
+	}
+	b.tail = append(b.tail, p...)
+}
+
+func (b *boundedStream) writeSpill(p []byte) {
+	if b.spillFile == nil || b.spillBytes >= maxSpillDiskBytes || len(p) == 0 {
+		return
+	}
+	rem := maxSpillDiskBytes - b.spillBytes
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	if n, err := b.spillFile.Write(p); err == nil {
+		b.spillBytes += int64(n)
+	}
+}
+
+func (b *boundedStream) Close() {
+	if b.spillFile != nil && !b.spillClosed {
+		_ = b.spillFile.Close()
+		b.spillClosed = true
+	}
+}
+
+func (b *boundedStream) Finalize() (trimmed string, truncated bool, spillPath string) {
+	b.Close()
+	if !b.truncated {
+		return b.buf.String(), false, ""
+	}
+	headStr := trimUTF8Prefix(string(b.head), len(b.head))
+	tailStr := trimUTF8Suffix(string(b.tail), len(b.tail))
+	dropped := b.totalBytes - int64(b.maxBytes)
+	if dropped < 0 {
+		dropped = 0
+	}
+	msg := fmt.Sprintf("\n\n... [truncated %d bytes; full output saved to %s] ...\n\n", dropped, b.spillPath)
+	return headStr + msg + tailStr, true, b.spillPath
+}
+
+func trimUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) > maxBytes {
+		s = s[:maxBytes]
+	}
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if r == utf8.RuneError && size == 1 {
+			s = s[:len(s)-1]
+			continue
+		}
+		break
+	}
+	return s
+}
+
+func trimUTF8Suffix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) > maxBytes {
+		s = s[len(s)-maxBytes:]
+	}
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return s
+}
+
 func summarizeCommand(cmd string) string {
 	s := strings.Join(strings.Fields(cmd), " ")
 	if len(s) > 80 {
-		return s[:77] + "..."
+		return policy.TruncateUTF8Bytes(s, 77, "...")
 	}
 	return s
 }
@@ -252,7 +474,7 @@ func cleanProgressLine(line string) string {
 		return ""
 	}
 	if len(s) > 160 {
-		s = s[:157] + "..."
+		s = policy.TruncateUTF8Bytes(s, 157, "...")
 	}
 	return s
 }
@@ -298,14 +520,35 @@ func truncateOutput(s string, maxBytes int, label string) (trimmed string, trunc
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s, false, ""
 	}
-	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("harmony-mcp-%s-%d.log", label, time.Now().UnixNano()))
-	if err := os.WriteFile(tmpPath, []byte(s), 0o600); err == nil {
-		spillPath = tmpPath
+	if f, err := os.CreateTemp("", "harmony-mcp-"+label+"-*.log"); err == nil {
+		_ = f.Chmod(0o600)
+		data := []byte(s)
+		if len(data) > maxSpillDiskBytes {
+			data = data[:maxSpillDiskBytes]
+		}
+		_, _ = f.Write(data)
+		_ = f.Close()
+		spillPath = f.Name()
+		registerSpillFile(spillPath)
 	}
 	headLen := maxBytes * 2 / 3
 	tailLen := maxBytes / 3
+	head := trimUTF8Prefix(s, headLen)
+	tail := trimUTF8Suffix(s, tailLen)
 	msg := fmt.Sprintf("\n\n... [truncated %d bytes; full output saved to %s] ...\n\n", len(s)-maxBytes, spillPath)
-	return s[:headLen] + msg + s[len(s)-tailLen:], true, spillPath
+	return head + msg + tail, true, spillPath
+}
+
+func truncateInlineOutput(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	headLen := maxBytes * 2 / 3
+	tailLen := maxBytes / 3
+	head := trimUTF8Prefix(s, headLen)
+	tail := trimUTF8Suffix(s, tailLen)
+	msg := fmt.Sprintf("\n\n... [truncated %d bytes] ...\n\n", len(s)-maxBytes)
+	return head + msg + tail, true
 }
 
 type processListInput struct {
@@ -372,6 +615,9 @@ func registerProcessKill(srv *mcp.Server, deps tools.Dependencies) {
 	}, func(ctx context.Context, in processKillInput) (processKillOutput, error) {
 		if in.PID == 0 {
 			return processKillOutput{}, errors.New("pid must be > 0")
+		}
+		if in.PID == uint32(os.Getpid()) {
+			return processKillOutput{}, errors.New("refusing to terminate the harmony-mcp process itself")
 		}
 		if err := deps.Platform.KillProcess(ctx, in.PID, in.Force); err != nil {
 			return processKillOutput{}, err

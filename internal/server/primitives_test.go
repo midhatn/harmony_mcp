@@ -328,3 +328,102 @@ func TestMCP2026PrimitivesResourcesPromptsTasksAndSanitizer(t *testing.T) {
 		t.Fatalf("expected error for unknown taskId in tasks/get")
 	}
 }
+
+func TestPromptsResourcesKillSwitchDisabledToolsAndReadOnlyTasksCancel(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	cfg.Policy.MaxOutputBytes = 64
+	cfg.Policy.DisabledTools = []string{"clipboard_get", "window_list"}
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	defer pol.Close()
+
+	mockPlat := &mockDesktopPlatform{
+		clipboard: strings.Repeat("SecretClipboardData_", 20),
+		windows: []platform.WindowInfo{
+			{Handle: 1, Title: "Private Window", Process: "secret.exe", PID: 100, Width: 800, Height: 600, Active: true},
+		},
+	}
+
+	tracker := tools.NewExecutionTracker()
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  mockPlat,
+		Transport: "http",
+		Tracker:   tracker,
+	})
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := mcpSrv.Connect(ctx, st, nil); err != nil {
+		t.Fatalf("srv.Connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "sec-prim-test", Version: "1.0.0"}, nil)
+	_ = mcp.AddSendingCustomMethod[*TaskCancelParams, *TaskResult](client, "tasks/cancel")
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer sess.Close()
+
+	// 1. disabled_tools=["clipboard_get", "window_list"] must block harmony://clipboard, host://clipboard/text,
+	//    harmony://windows, host://windows/open, AND omit windows from summarize_workspace!
+	for _, uri := range []string{"harmony://clipboard", "host://clipboard/text", "harmony://windows", "host://windows/open"} {
+		if _, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri}); err == nil {
+			t.Fatalf("expected resource %q denied when underlying tool is disabled", uri)
+		}
+	}
+	sumPrompt, err := sess.GetPrompt(ctx, &mcp.GetPromptParams{Name: "summarize_workspace"})
+	if err != nil {
+		t.Fatalf("summarize_workspace when unpaused: %v", err)
+	}
+	sumTxt := sumPrompt.Messages[0].Content.(*mcp.TextContent).Text
+	if strings.Contains(sumTxt, "Private Window") {
+		t.Fatalf("summarize_workspace leaked windows despite window_list being disabled: %s", sumTxt)
+	}
+
+	// 2. Engaging Emergency Kill-Switch must block summarize_workspace, inspect_screen, and harmony://system/info!
+	pol.SetPaused(true)
+	if _, err := sess.GetPrompt(ctx, &mcp.GetPromptParams{Name: "summarize_workspace"}); err == nil {
+		t.Fatalf("expected summarize_workspace blocked when paused")
+	}
+	if _, err := sess.GetPrompt(ctx, &mcp.GetPromptParams{Name: "inspect_screen"}); err == nil {
+		t.Fatalf("expected inspect_screen blocked when paused")
+	}
+	if _, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "harmony://system/info"}); err == nil {
+		t.Fatalf("expected harmony://system/info blocked when paused")
+	}
+	pol.SetPaused(false)
+
+	// 3. Readonly profile must reject tasks/cancel (mutating operation: readOnly=false) AND truncate clipboard resources!
+	roCfg := config.DefaultConfig()
+	roCfg.Policy.Profile = config.ProfileReadOnly
+	roCfg.Policy.AuditLogPath = ""
+	roCfg.Policy.MaxOutputBytes = 32
+	roPol, _ := policy.New(roCfg.Policy)
+	defer roPol.Close()
+	roTracker := tools.NewExecutionTracker()
+	roSrv := NewMCPServer(tools.Dependencies{Policy: roPol, Platform: mockPlat, Transport: "http", Tracker: roTracker})
+	roCT, roST := mcp.NewInMemoryTransports()
+	_, _ = roSrv.Connect(ctx, roST, nil)
+	roClient := mcp.NewClient(&mcp.Implementation{Name: "ro-prim", Version: "1.0.0"}, nil)
+	_ = mcp.AddSendingCustomMethod[*TaskCancelParams, *TaskResult](roClient, "tasks/cancel")
+	roSess, _ := roClient.Connect(ctx, roCT, nil)
+	defer roSess.Close()
+
+	tid, _, finish := roTracker.StartTask(context.Background(), "fs_read")
+	defer finish(nil)
+	if _, err := mcp.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, roSess, "tasks/cancel", &TaskCancelParams{TaskID: tid}); err == nil {
+		t.Fatalf("expected tasks/cancel rejected under readonly profile")
+	}
+
+	clipRes, err := roSess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "harmony://clipboard"})
+	if err != nil {
+		t.Fatalf("harmony://clipboard in readonly: %v", err)
+	}
+	if len(clipRes.Contents[0].Text) > 64 {
+		t.Fatalf("expected harmony://clipboard truncated to max_output_bytes, got len=%d", len(clipRes.Contents[0].Text))
+	}
+}

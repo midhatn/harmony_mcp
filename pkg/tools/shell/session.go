@@ -27,10 +27,15 @@ type interactiveSession struct {
 	stdin     io.WriteCloser
 	doneCh    chan struct{}
 
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	exited  bool
-	exitErr error
+	stdinMu     sync.Mutex
+	stdinClosed bool
+	pendingLine string
+
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	exited   bool
+	exitedAt time.Time
+	exitErr  error
 }
 
 func (s *interactiveSession) pump(r io.Reader) {
@@ -67,8 +72,19 @@ func (s *interactiveSession) hasOutput() bool {
 	return s.buf.Len() > 0
 }
 
+func (s *interactiveSession) isExited() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exited
+}
+
 func (s *interactiveSession) close() error {
-	_ = s.stdin.Close()
+	s.stdinMu.Lock()
+	if !s.stdinClosed && s.stdin != nil {
+		s.stdinClosed = true
+		_ = s.stdin.Close()
+	}
+	s.stdinMu.Unlock()
 	if s.pg != nil {
 		s.pg.Kill()
 	}
@@ -78,17 +94,82 @@ func (s *interactiveSession) close() error {
 	return nil
 }
 
+const (
+	maxConcurrentSessions = 10
+	maxRetainedExited     = 16
+	exitedSessionGrace    = 60 * time.Second
+)
+
 type sessionManager struct {
-	mu       sync.Mutex
-	sessions map[string]*interactiveSession
+	mu            sync.Mutex
+	pendingStarts int
+	sessions      map[string]*interactiveSession
 }
 
 func newSessionManager() *sessionManager {
 	return &sessionManager{sessions: make(map[string]*interactiveSession)}
 }
 
+func (m *sessionManager) pruneExitedLocked(now time.Time) {
+	type exitedItem struct {
+		id string
+		at time.Time
+	}
+	var exited []exitedItem
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		isEx := s.exited
+		at := s.exitedAt
+		s.mu.Unlock()
+		if !isEx {
+			continue
+		}
+		if !at.IsZero() && now.Sub(at) > exitedSessionGrace {
+			delete(m.sessions, id)
+			continue
+		}
+		exited = append(exited, exitedItem{id: id, at: at})
+	}
+	for len(exited) > maxRetainedExited {
+		oldestIdx := 0
+		for i := 1; i < len(exited); i++ {
+			if exited[i].at.Before(exited[oldestIdx].at) {
+				oldestIdx = i
+			}
+		}
+		delete(m.sessions, exited[oldestIdx].id)
+		exited = append(exited[:oldestIdx], exited[oldestIdx+1:]...)
+	}
+}
+
+func (m *sessionManager) activeCountLocked() int {
+	n := m.pendingStarts
+	for _, s := range m.sessions {
+		if !s.isExited() {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *sessionManager) Close() {
+	m.mu.Lock()
+	list := make([]*interactiveSession, 0, len(m.sessions))
+	for id, s := range m.sessions {
+		list = append(list, s)
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+	for _, s := range list {
+		_ = s.close()
+	}
+}
+
 func registerInteractiveSessions(srv *mcp.Server, deps tools.Dependencies) {
 	mgr := newSessionManager()
+	if deps.Tracker != nil {
+		deps.Tracker.RegisterCleanup(mgr.Close)
+	}
 	registerSessionStart(srv, deps, mgr)
 	registerSessionSend(srv, deps, mgr)
 	registerSessionClose(srv, deps, mgr)
@@ -124,11 +205,22 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		}
 
 		mgr.mu.Lock()
-		if len(mgr.sessions) >= 10 {
+		mgr.pruneExitedLocked(time.Now())
+		if mgr.activeCountLocked() >= maxConcurrentSessions {
 			mgr.mu.Unlock()
 			return sessionStartOutput{}, errors.New("maximum 10 concurrent interactive shell sessions reached; close an existing session first")
 		}
+		mgr.pendingStarts++
 		mgr.mu.Unlock()
+
+		committed := false
+		defer func() {
+			if !committed {
+				mgr.mu.Lock()
+				mgr.pendingStarts--
+				mgr.mu.Unlock()
+			}
+		}()
 
 		bin, args := resolveInteractiveShell(in.Shell)
 		cmd := exec.Command(bin, args...)
@@ -185,13 +277,16 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			}
 			sess.mu.Lock()
 			sess.exited = true
+			sess.exitedAt = time.Now()
 			sess.exitErr = err
 			sess.mu.Unlock()
 			close(sess.doneCh)
 		}()
 
 		mgr.mu.Lock()
+		mgr.pendingStarts--
 		mgr.sessions[id] = sess
+		committed = true
 		mgr.mu.Unlock()
 
 		return sessionStartOutput{SessionID: id, Shell: bin, Status: "started"}, nil
@@ -224,12 +319,6 @@ func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionM
 			OpenWorldHint:   tools.BoolPtr(true),
 		},
 	}, func(ctx context.Context, in sessionSendInput) (sessionSendOutput, error) {
-		if in.Input != "" {
-			if err := deps.Policy.CheckCommand(in.Input); err != nil {
-				return sessionSendOutput{}, err
-			}
-		}
-
 		mgr.mu.Lock()
 		sess, ok := mgr.sessions[in.SessionID]
 		mgr.mu.Unlock()
@@ -243,15 +332,56 @@ func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionM
 			if in.AppendNewline != nil {
 				appendNL = *in.AppendNewline
 			}
-			if appendNL && !strings.HasSuffix(payload, "\n") {
-				if runtime.GOOS == "windows" {
-					payload += "\r\n"
-				} else {
-					payload += "\n"
+
+			sess.stdinMu.Lock()
+			if sess.stdinClosed {
+				sess.stdinMu.Unlock()
+				return sessionSendOutput{}, errors.New("session stdin is closed")
+			}
+
+			// Reassemble split chunks across append_newline=false calls before running
+			// Policy.CheckCommand so blocked commands cannot be smuggled across writes.
+			assembled := sess.pendingLine + payload
+			if err := deps.Policy.CheckCommand(assembled); err != nil {
+				sess.stdinMu.Unlock()
+				return sessionSendOutput{}, err
+			}
+			for _, line := range strings.Split(strings.ReplaceAll(assembled, "\r\n", "\n"), "\n") {
+				if strings.TrimSpace(line) != "" {
+					if err := deps.Policy.CheckCommand(line); err != nil {
+						sess.stdinMu.Unlock()
+						return sessionSendOutput{}, err
+					}
 				}
 			}
-			if _, err := io.WriteString(sess.stdin, payload); err != nil {
-				return sessionSendOutput{}, fmt.Errorf("write to session stdin: %w", err)
+
+			writePayload := payload
+			if appendNL && !strings.HasSuffix(writePayload, "\n") {
+				if runtime.GOOS == "windows" {
+					writePayload += "\r\n"
+				} else {
+					writePayload += "\n"
+				}
+			}
+			_, writeErr := io.WriteString(sess.stdin, writePayload)
+			if writeErr == nil {
+				if appendNL || strings.HasSuffix(payload, "\n") || strings.HasSuffix(payload, "\r") {
+					sess.pendingLine = ""
+				} else {
+					norm := strings.ReplaceAll(assembled, "\r\n", "\n")
+					if idx := strings.LastIndexAny(norm, "\n\r"); idx >= 0 {
+						sess.pendingLine = norm[idx+1:]
+					} else {
+						sess.pendingLine = norm
+					}
+					if len(sess.pendingLine) > 4096 {
+						sess.pendingLine = trimUTF8Suffix(sess.pendingLine, 4096)
+					}
+				}
+			}
+			sess.stdinMu.Unlock()
+			if writeErr != nil {
+				return sessionSendOutput{}, fmt.Errorf("write to session stdin: %w", writeErr)
 			}
 		}
 
@@ -279,7 +409,7 @@ func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionM
 
 		raw, running := sess.drain()
 		maxBytes := deps.Policy.Config().MaxOutputBytes
-		trimmed, truncated, _ := truncateOutput(raw, maxBytes, "session")
+		trimmed, truncated := truncateInlineOutput(raw, maxBytes)
 		return sessionSendOutput{
 			SessionID: in.SessionID,
 			Output:    trimmed,
