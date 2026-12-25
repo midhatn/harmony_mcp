@@ -87,3 +87,14 @@ hub:
 		t.Fatalf("expected omitted hub.enabled with servers to default to enabled")
 	}
 }
+
+func TestQuranDBEnvOverride(t *testing.T) {
+	t.Setenv("HARMONY_QURAN_DB", "/opt/harmony/hqur_v1.q4qr")
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.yaml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Quran.DBPath != "/opt/harmony/hqur_v1.q4qr" {
+		t.Fatalf("expected HARMONY_QURAN_DB override, got %q", cfg.Quran.DBPath)
+	}
+}

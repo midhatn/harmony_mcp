@@ -18,14 +18,15 @@ import (
 
 // Dependencies bundles shared runtime services injected into every tool pack.
 type Dependencies struct {
-	Policy     *policy.Engine
-	Platform   platform.Platform
-	Transport  string // "http" or "stdio"
-	PublicURL  string // optional external HTTPS base URL (used for icon URLs)
-	Headless   bool   // when true, desktop GUI/window tools are hidden
-	Tracker    *ExecutionTracker
-	OnActivity func(toolName, label string)
-	Registry   *Registry // populated by Register, used by the batch tool
+	Policy      *policy.Engine
+	Platform    platform.Platform
+	Transport   string // "http" or "stdio"
+	PublicURL   string // optional external HTTPS base URL (used for icon URLs)
+	QuranDBPath string // optional local offline canonical Quran corpus (Tanzil UTF-8/XML or HQUR v1 .q4qr)
+	Headless    bool   // when true, desktop GUI/window tools are hidden
+	Tracker     *ExecutionTracker
+	OnActivity  func(toolName, label string)
+	Registry    *Registry // populated by Register, used by the batch tool
 }
 
 // ToolInvoker executes a registered tool with decoded JSON-style arguments.
@@ -123,6 +124,8 @@ func activityLabel(ctx context.Context, tool *mcp.Tool) string {
 		verb = "Working with files"
 	case "office_inspect", "office_read", "office_create", "office_edit":
 		verb = "Working with Office documents"
+	case "quran_grounding_rules", "quran_lookup_ayah", "quran_verify_quote", "quran_search_offline", "quran_metadata":
+		verb = "Verifying Quran offline"
 	case "clipboard_get", "clipboard_set":
 		verb = "Using clipboard"
 	case "notify":

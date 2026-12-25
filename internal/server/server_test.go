@@ -261,6 +261,30 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	if !strings.Contains(string(officeRaw), "مرحبا من هارموني") || !strings.Contains(string(officeRaw), "Second paragraph") {
 		t.Fatalf("unexpected office_read output: %s", string(officeRaw))
 	}
+
+	// Test 100%-offline Quran metadata (including 15th Sajdah 22:77) and grounding nonce via NewMCPServer.
+	qMetaRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "quran_metadata",
+		Arguments: map[string]any{"reference": "22:77"},
+	})
+	if err != nil || qMetaRes.IsError {
+		t.Fatalf("quran_metadata failed: err=%v res=%+v", err, qMetaRes)
+	}
+	qMetaRaw, _ := json.Marshal(qMetaRes.StructuredContent)
+	if !strings.Contains(string(qMetaRaw), `"is_sajdah":true`) || !strings.Contains(string(qMetaRaw), `"22:77"`) {
+		t.Fatalf("expected 15th Sajdah 22:77 in quran_metadata output: %s", string(qMetaRaw))
+	}
+	qGndRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "quran_grounding_rules",
+		Arguments: map[string]any{},
+	})
+	if err != nil || qGndRes.IsError {
+		t.Fatalf("quran_grounding_rules failed: err=%v res=%+v", err, qGndRes)
+	}
+	qGndRaw, _ := json.Marshal(qGndRes.StructuredContent)
+	if !strings.Contains(string(qGndRaw), `"grounding_nonce":"gnd-`) {
+		t.Fatalf("expected gnd- nonce in quran_grounding_rules output: %s", string(qGndRaw))
+	}
 }
 
 func newTestSession(t *testing.T, mutate func(*config.Config)) *mcp.ClientSession {
@@ -417,12 +441,12 @@ func TestReadOnlyProfileHidesDisallowedTools(t *testing.T) {
 			t.Fatalf("readonly profile should hide %s from tools/list", hidden)
 		}
 	}
-	for _, visible := range []string{"fs_read", "fs_list", "fs_search", "office_inspect", "office_read", "ui_inspect", "screen_capture", "window_list", "batch_read"} {
+	for _, visible := range []string{"fs_read", "fs_list", "fs_search", "office_inspect", "office_read", "quran_grounding_rules", "quran_lookup_ayah", "quran_verify_quote", "quran_search_offline", "quran_metadata", "ui_inspect", "screen_capture", "window_list", "batch_read"} {
 		if !seen[visible] {
 			t.Fatalf("readonly profile should keep %s in tools/list", visible)
 		}
 	}
-	if len(listRes.Tools) >= 20 {
+	if len(listRes.Tools) >= 24 {
 		t.Fatalf("expected readonly tools/list to be small, got %d tools", len(listRes.Tools))
 	}
 }

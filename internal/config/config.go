@@ -31,6 +31,13 @@ type Config struct {
 	UI         UIConfig                   `yaml:"ui"`
 	Hub        HubConfig                  `yaml:"hub"`
 	HubServers map[string]HubServerConfig `yaml:"hub_servers,omitempty"`
+	Quran      QuranConfig                `yaml:"quran"`
+}
+
+// QuranConfig configures the optional local offline canonical Hafs Uthmani Quran corpus
+// (Tanzil Uthmani CC BY 3.0 UTF-8/XML or Harmony HQUR v1 .q4qr binary pack).
+type QuranConfig struct {
+	DBPath string `yaml:"db_path"`
 }
 
 // UIConfig configures the visual screen-edge overlay, system tray, and smooth mouse animation.
@@ -333,6 +340,9 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := firstEnv("HARMONY_MCP_PROFILE", "GEMINI_PC_MCP_PROFILE"); v != "" {
 		c.Policy.Profile = v
+	}
+	if v := firstEnv("HARMONY_QURAN_DB", "HARMONY_MCP_QURAN_DB"); v != "" {
+		c.Quran.DBPath = v
 	}
 }
 
