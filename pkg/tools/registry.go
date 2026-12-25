@@ -121,6 +121,8 @@ func activityLabel(ctx context.Context, tool *mcp.Tool) string {
 		verb = "Interactive terminal"
 	case "fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "fs_manage":
 		verb = "Working with files"
+	case "office_inspect", "office_read", "office_create", "office_edit":
+		verb = "Working with Office documents"
 	case "clipboard_get", "clipboard_set":
 		verb = "Using clipboard"
 	case "notify":

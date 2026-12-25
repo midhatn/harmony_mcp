@@ -235,6 +235,32 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	if err != nil || sysRes.IsError {
 		t.Fatalf("system_info failed: err=%v res=%+v", err, sysRes)
 	}
+
+	// Test native OOXML office_create -> office_edit -> office_inspect -> office_read roundtrip via NewMCPServer.
+	tmpDocx := filepath.Join(t.TempDir(), "server_roundtrip.docx")
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "office_create",
+		Arguments: map[string]any{"path": tmpDocx, "title": "Server Roundtrip", "paragraphs": []string{"مرحبا من هارموني"}},
+	}); err != nil || res.IsError {
+		t.Fatalf("office_create failed: err=%v res=%+v", err, res)
+	}
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "office_edit",
+		Arguments: map[string]any{"path": tmpDocx, "action": "append_paragraph", "text": "Second paragraph"},
+	}); err != nil || res.IsError {
+		t.Fatalf("office_edit failed: err=%v res=%+v", err, res)
+	}
+	officeReadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "office_read",
+		Arguments: map[string]any{"path": tmpDocx},
+	})
+	if err != nil || officeReadRes.IsError {
+		t.Fatalf("office_read failed: err=%v res=%+v", err, officeReadRes)
+	}
+	officeRaw, _ := json.Marshal(officeReadRes.StructuredContent)
+	if !strings.Contains(string(officeRaw), "مرحبا من هارموني") || !strings.Contains(string(officeRaw), "Second paragraph") {
+		t.Fatalf("unexpected office_read output: %s", string(officeRaw))
+	}
 }
 
 func newTestSession(t *testing.T, mutate func(*config.Config)) *mcp.ClientSession {
@@ -386,12 +412,12 @@ func TestReadOnlyProfileHidesDisallowedTools(t *testing.T) {
 	for _, tl := range listRes.Tools {
 		seen[tl.Name] = true
 	}
-	for _, hidden := range []string{"batch", "fs_write", "fs_edit", "fs_manage", "shell_exec", "shell_session_start", "mouse_action", "keyboard_action", "gui_batch", "app_launch", "process_kill"} {
+	for _, hidden := range []string{"batch", "fs_write", "fs_edit", "fs_manage", "office_create", "office_edit", "shell_exec", "shell_session_start", "mouse_action", "keyboard_action", "gui_batch", "app_launch", "process_kill"} {
 		if seen[hidden] {
 			t.Fatalf("readonly profile should hide %s from tools/list", hidden)
 		}
 	}
-	for _, visible := range []string{"fs_read", "fs_list", "fs_search", "ui_inspect", "screen_capture", "window_list", "batch_read"} {
+	for _, visible := range []string{"fs_read", "fs_list", "fs_search", "office_inspect", "office_read", "ui_inspect", "screen_capture", "window_list", "batch_read"} {
 		if !seen[visible] {
 			t.Fatalf("readonly profile should keep %s in tools/list", visible)
 		}
@@ -1018,6 +1044,7 @@ func TestHeadlessModeHidesDesktopGUITools(t *testing.T) {
 	for _, visible := range []string{
 		"shell_exec", "shell_session_start", "process_list", "process_kill",
 		"fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "fs_manage",
+		"office_inspect", "office_read", "office_create", "office_edit",
 		"system_info", "batch_read", "batch",
 	} {
 		if !seen[visible] {

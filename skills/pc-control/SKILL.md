@@ -9,7 +9,7 @@ Follow these rules so tasks finish in fewer turns, stay within mobile VLM visual
 
 ## 1. Silent tools and MCP primitives first, vision only when needed
 
-- Read `harmony://system/info`, `harmony://windows`, or `harmony://clipboard` (all automatically sanitized of `Cf`/`Cc` invisible spoofing characters) and use `fs_*`, `shell_exec`, `shell_session_*`, `process_*`, `system_info`, and `clipboard_*` whenever a task does not require visual desktop interaction.
+- Read `harmony://system/info`, `harmony://windows`, or `harmony://clipboard` (all automatically sanitized of `Cf`/`Cc` invisible spoofing characters) and use `fs_*`, `office_*`, `shell_exec`, `shell_session_*`, `process_*`, `system_info`, and `clipboard_*` whenever a task does not require visual desktop interaction.
 - Use `hub_list_servers` -> `hub_search_tools` -> `hub_call` whenever a local stdio MCP server (Git, Playwright, Chrome DevTools, Obsidian, Blender, SQLite, etc.) can handle the task directly without pixel clicking.
 - Use `tasks/list`, `tasks/get`, and `tasks/cancel` to track or abort long-running shell/build tasks cleanly.
 
