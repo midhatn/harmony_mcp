@@ -112,6 +112,7 @@ func cmdStart(args []string) error {
 	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay during GUI control")
 	noSmoothMouse := fs.Bool("no-smooth-mouse", false, "Disable smooth eased mouse animation (teleport cursor instantly)")
 	enableTray := fs.Bool("tray", false, "Show a Windows system tray icon with Pause/Dashboard/Copy/Quit controls")
+	quranDB := fs.String("quran-db", "", "Path to local offline canonical Quran corpus (Tanzil Uthmani UTF-8/XML or HQUR v1 .q4qr pack)")
 	_ = fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
@@ -165,6 +166,9 @@ func cmdStart(args []string) error {
 	}
 	if *passphrase != "" {
 		cfg.Auth.Passphrase = *passphrase
+	}
+	if strings.TrimSpace(*quranDB) != "" {
+		cfg.Quran.DBPath = strings.TrimSpace(*quranDB)
 	}
 	if *noOverlay || cfg.Server.Headless {
 		f := false
@@ -265,13 +269,14 @@ func cmdStart(args []string) error {
 	}
 
 	mcpSrv := server.NewMCPServer(tools.Dependencies{
-		Policy:     pol,
-		Platform:   plat,
-		Transport:  mode,
-		PublicURL:  cfg.Server.PublicURL,
-		Headless:   cfg.Server.Headless,
-		Tracker:    tracker,
-		OnActivity: onActivity,
+		Policy:      pol,
+		Platform:    plat,
+		Transport:   mode,
+		PublicURL:   cfg.Server.PublicURL,
+		QuranDBPath: cfg.Quran.DBPath,
+		Headless:    cfg.Server.Headless,
+		Tracker:     tracker,
+		OnActivity:  onActivity,
 	}, hubMgr)
 
 	if mode == "stdio" {

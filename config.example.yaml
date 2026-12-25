@@ -76,3 +76,10 @@ hub:
   #     tool_filter:
   #       mode: allow
   #       list: ["git_status", "git_diff", "git_log"]
+
+quran:
+  # Optional local offline canonical Hafs Uthmani Quran corpus path
+  # (Tanzil Uthmani CC BY 3.0 UTF-8/XML or Harmony HQUR v1 .q4qr binary pack;
+  # env override: HARMONY_QURAN_DB). When empty, quran_metadata remains available
+  # offline while lookup/verify/search fail closed rather than guessing from memory.
+  db_path: ""

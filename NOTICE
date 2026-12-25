@@ -25,6 +25,16 @@ Major additions in Harmony MCP (MIT-licensed, pure-Go CGO_ENABLED=0) include:
   - Cross-platform Windows (Win32/UIA), Linux (X11/Wayland + /proc), macOS
     (screencapture/osascript/pbcopy), and --headless server drivers
   - Embedded universal stdio MCP Hub (/mcp/s/{name} + 3-tool meta-router)
+  - 100%-offline zero-corruption Quran verification MCP tool suite
+    (pkg/tools/quran: quran_grounding_rules, quran_lookup_ayah, quran_verify_quote,
+    quran_search_offline, quran_metadata) with U+06DD End-of-Ayah sanitizer carve-out
+
+Third-Party Data Attribution:
+  - Built-in Quran structural metadata tables (114 Surahs, 6,236 Ayahs, 30 Juz,
+    604 Madani Mushaf pages, and 15 Sajdah coordinates including 22:77) and optional
+    offline Uthmani corpus loading support Tanzil Project data:
+      https://tanzil.net
+      Licensed under Creative Commons Attribution 3.0 (CC BY 3.0).
 
 Sibling repositories in the Harmony 4-Repo Ecosystem:
   - Bare-metal Hexagon v81/v79/v85 DSP & ARM64 C11 Engine (Apache-2.0):

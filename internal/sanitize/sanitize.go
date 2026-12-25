@@ -15,10 +15,16 @@ func isJoiner(r rune) bool {
 	return r == 0x200C || r == 0x200D
 }
 
+func isAllowedQuranFormat(r rune) bool {
+	// Preserve U+06DD (۝ ARABIC END OF AYAH): Unicode General Category Cf,
+	// but a visible Quranic verse-end marker that must never be stripped.
+	return r == 0x06DD
+}
+
 func isBlockedInvisible(r rune) bool {
 	// Preserve ZWNJ (U+200C) and ZWJ (U+200D) for legitimate Persian/Urdu/Indic
 	// morphology and compound ZWJ emoji (consecutive joiner runs are collapsed separately).
-	if isJoiner(r) {
+	if isJoiner(r) || isAllowedQuranFormat(r) {
 		return false
 	}
 	// Explicit Unicode Tag block (U+E0000..U+E007F) and Variation Selector Supplement
@@ -44,7 +50,8 @@ func isBlockedInvisible(r rune) bool {
 
 // Text strips invisible Unicode Cf/bidi/tag/smuggling characters and Cc control characters
 // (except benign multiline whitespace \t, \n, \r) while preserving single legitimate ZWNJ
-// (U+200C) and ZWJ (U+200D) joiners for Persian/Urdu/Indic scripts and ZWJ emoji.
+// (U+200C) and ZWJ (U+200D) joiners for Persian/Urdu/Indic scripts and ZWJ emoji, as well
+// as U+06DD (۝ ARABIC END OF AYAH) so Quranic verse-end markers are never deleted.
 func Text(s string) string {
 	if s == "" {
 		return s
@@ -100,7 +107,8 @@ func Text(s string) string {
 
 // Label strips invisible Unicode Cf/bidi/tag/smuggling characters and Cc control characters
 // from single-line labels (window titles, UIA element names, automation IDs, process names),
-// converting \r, \n, and \t into spaces while preserving single ZWNJ/ZWJ joiners.
+// converting \r, \n, and \t into spaces while preserving single ZWNJ/ZWJ joiners and U+06DD
+// (۝ ARABIC END OF AYAH).
 func Label(s string) string {
 	if s == "" {
 		return s

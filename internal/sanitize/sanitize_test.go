@@ -50,3 +50,37 @@ func TestSanitizeLabelFlattensWhitespaceAndStripsControls(t *testing.T) {
 		t.Fatalf("Text modified clean string: got %q", Text(clean))
 	}
 }
+
+func TestSanitizePreservesQuranicEndOfAyahAndMarksWhileStrippingHostileCf(t *testing.T) {
+	// U+06DD (۝ ARABIC END OF AYAH) is Unicode General Category Cf, but must NEVER
+	// be stripped from Quranic text or labels, while hostile Cf/bidi/Tag characters
+	// adjacent to it MUST still be removed.
+	pureQuran := "بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ \u06DD١ ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَـٰلَمِينَ \u06DD٢"
+	if got := Text(pureQuran); got != pureQuran {
+		t.Fatalf("Text() modified pure Quranic U+06DD string:\n got  %q\n want %q", got, pureQuran)
+	}
+	if got := Label(pureQuran); got != pureQuran {
+		t.Fatalf("Label() modified pure Quranic U+06DD string:\n got  %q\n want %q", got, pureQuran)
+	}
+
+	// Preserve all Quranic Waqf signs (U+06D6..U+06DC), End of Ayah (U+06DD),
+	// Rub el Hizb (U+06DE), Rounded Zero (U+06DF), and Sajdah (U+06E9).
+	quranMarks := "۞ ٱللَّهُ لَآ إِلَـٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ ۚ لَا تَأْخُذُهُۥ سِنَةٌ وَلَا نَوْمٌ ۖ ۗ ۘ ۙ ۛ ۜ ۟ ۩ \u06DD٢٥٥"
+	if got := Text(quranMarks); got != quranMarks {
+		t.Fatalf("Text() stripped Quranic marks:\n got  %q\n want %q", got, quranMarks)
+	}
+	if got := Label(quranMarks); got != quranMarks {
+		t.Fatalf("Label() stripped Quranic marks:\n got  %q\n want %q", got, quranMarks)
+	}
+
+	// Mix U+06DD with hostile Cf prompt-smuggling characters (RLO U+202E, ALM U+061C,
+	// ZWSP U+200B, BOM U+FEFF, Soft Hyphen U+00AD, Plane-14 Tag U+E0041, C0 control).
+	mixed := "قُلْ هُوَ ٱللَّهُ أَحَدٌ \u202E\u061C\u200B\uFEFF\u00AD\U000E0041\x00\u06DD١"
+	wantMixed := "قُلْ هُوَ ٱللَّهُ أَحَدٌ \u06DD١"
+	if got := Text(mixed); got != wantMixed {
+		t.Fatalf("Text() with mixed hostile Cf + U+06DD:\n got  %q\n want %q", got, wantMixed)
+	}
+	if got := Label(mixed); got != wantMixed {
+		t.Fatalf("Label() with mixed hostile Cf + U+06DD:\n got  %q\n want %q", got, wantMixed)
+	}
+}
