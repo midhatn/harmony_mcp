@@ -18,7 +18,7 @@ internal/sanitize/     Unicode Cf/Cc/bidi/Tag indirect prompt-injection sanitize
 internal/server/       MCP server setup, MCP 2026-07-28 resources/prompts/tasks, Streamable HTTP / Stdio transports, Control SSE, local /ui
 internal/tray/         Windows system tray controls
 internal/tunnel/       Tunnel runners (tailscale-serve, tailscale, ngrok, cloudflared)
-pkg/tools/             Modular MCP tool packs (shell, fs, gui, window, system, batch, progress)
+pkg/tools/             Modular MCP tool packs (shell, fs, office, gui, window, system, batch, progress)
 ```
 
 ## Development workflow

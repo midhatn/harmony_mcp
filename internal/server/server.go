@@ -25,6 +25,7 @@ import (
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 	"github.com/midhatn/harmony_mcp/pkg/tools/fs"
 	"github.com/midhatn/harmony_mcp/pkg/tools/gui"
+	"github.com/midhatn/harmony_mcp/pkg/tools/office"
 	"github.com/midhatn/harmony_mcp/pkg/tools/shell"
 	"github.com/midhatn/harmony_mcp/pkg/tools/system"
 	"github.com/midhatn/harmony_mcp/pkg/tools/window"
@@ -58,9 +59,9 @@ func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 	if deps.Tracker == nil {
 		deps.Tracker = tools.NewExecutionTracker()
 	}
-	desc := "Zero-cloud Harmony MCP server for shell, files, mobile-VLM screen vision (Set-of-Mark + dHash dedup + lossless WebP), UI automation, mouse/keyboard, window management, and embedded stdio MCP Hub."
+	desc := "Zero-cloud Harmony MCP server for shell, files, native OOXML Office documents (.docx/.xlsx/.pptx), mobile-VLM screen vision (Set-of-Mark + dHash dedup + lossless WebP), UI automation, mouse/keyboard, window management, and embedded stdio MCP Hub."
 	if deps.Headless {
-		desc = "Headless Harmony MCP server for shell, interactive terminals, process management, filesystem operations, system info, and embedded stdio MCP Hub."
+		desc = "Headless Harmony MCP server for shell, interactive terminals, process management, filesystem & Office document operations, system info, and embedded stdio MCP Hub."
 	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
@@ -71,7 +72,7 @@ func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 		WebsiteURL:  "https://github.com/midhatn/harmony_mcp",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Harmony MCP host server. Provides shell execution & interactive sessions (with live progress and Job Object cleanup), process management, filesystem read/write/edit/search/manage, batch_read/batch turn-collapsing meta-tools, MCP resources (harmony://system/info, harmony://clipboard, harmony://windows), prompts (inspect_screen, summarize_workspace), cancellable tasks (tasks/get, tasks/cancel, tasks/list), and optional embedded stdio MCP Hub. On desktop hosts also provides mobile-VLM screen_capture (format=webp|png|jpeg, target_tokens, som=true, skip_if_unchanged=true, zoom_som_id), ui_inspect (format=compact), ui_click (som_id), mouse/keyboard input, gui_batch (som_click), window/app management, clipboard, notifications, and media control.",
+		Instructions: "Harmony MCP host server. Provides shell execution & interactive sessions (with live progress and Job Object cleanup), process management, filesystem read/write/edit/search/manage, native Office document tools (office_inspect, office_read, office_create, office_edit for .docx/.xlsx/.pptx), batch_read/batch turn-collapsing meta-tools, MCP resources (harmony://system/info, harmony://clipboard, harmony://windows), prompts (inspect_screen, summarize_workspace), cancellable tasks (tasks/get, tasks/cancel, tasks/list), and optional embedded stdio MCP Hub. On desktop hosts also provides mobile-VLM screen_capture (format=webp|png|jpeg, target_tokens, som=true, skip_if_unchanged=true, zoom_som_id), ui_inspect (format=compact), ui_click (som_id), mouse/keyboard input, gui_batch (som_click), window/app management, clipboard, notifications, and media control.",
 		Capabilities: &mcp.ServerCapabilities{
 			Experimental: map[string]any{
 				"tasks": map[string]any{
@@ -93,6 +94,7 @@ func NewMCPServer(deps tools.Dependencies, hubMgr ...*hub.Manager) *mcp.Server {
 	tools.RegisterBatch(srv, deps)
 	shell.Register(srv, deps)
 	fs.Register(srv, deps)
+	office.Register(srv, deps)
 	if !deps.Headless {
 		gui.Register(srv, deps)
 		window.Register(srv, deps)
