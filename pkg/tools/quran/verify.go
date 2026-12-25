@@ -16,6 +16,7 @@ const (
 	VerifyStatusAmbiguous    = "AMBIGUOUS"
 
 	maxVerifyQueryWords = 500
+	maxVerifySpanWords  = 1500
 	maxSearchQueryWords = 64
 )
 
@@ -25,7 +26,7 @@ type WordDiff struct {
 	WordIndex int    `json:"word_index"` // 1-based word index within the matched canonical span (matches 1..50 for Ayat al-Kursi)
 	AyahKey   string `json:"ayah_key,omitempty"`
 	AyahWord  int    `json:"ayah_word_index,omitempty"` // 1-based word index inside that specific ayah
-	Kind      string `json:"kind"`                      // LETTER_MISMATCH, HARAKAH_MISMATCH, MISSING_WORD, EXTRA_WORD
+	Kind      string `json:"kind"`                      // LETTER_MISMATCH, HARAKAH_MISMATCH, MISSING_WORD, EXTRA_WORD, WAQF_MISMATCH, SAJDAH_MISMATCH
 	Observed  string `json:"observed,omitempty"`
 	Canonical string `json:"canonical,omitempty"`
 	Detail    string `json:"detail"`
@@ -47,6 +48,7 @@ type VerifyResult struct {
 	Status             string               `json:"status"` // EXACT_MATCH, MISMATCH_WITH_DIFF, NOT_QURAN, AMBIGUOUS
 	Grounded           bool                 `json:"grounded"`
 	Surah              int                  `json:"surah,omitempty"`
+	SurahEnd           int                  `json:"surah_end,omitempty"`
 	AyahStart          int                  `json:"ayah_start,omitempty"`
 	AyahEnd            int                  `json:"ayah_end,omitempty"`
 	VerseKey           string               `json:"verse_key,omitempty"`
@@ -115,20 +117,24 @@ func (c *Corpus) VerifyQuote(quote string, expectedRef string) (*VerifyResult, e
 
 	// Optional explicit expected_ref disambiguates repeated verses (e.g. 55:13) while still
 	// strictly enforcing NOT_QURAN similarity gates so non-Quran Arabic is NEVER force-matched.
+	// Disjoint or unsorted comma-separated refs are grouped into bounded contiguous runs
+	// (never bridged across intervening verses).
 	var spans []wordSpan
 	if strings.TrimSpace(expectedRef) != "" {
 		refs, err := ParseRefSpec(expectedRef, 50)
 		if err != nil {
 			return nil, fmt.Errorf("invalid expected_ref %q: %w", expectedRef, err)
 		}
-		span, err := c.wordSpanForRefs(refs)
+		runSpans, err := c.wordSpansForRefs(refs)
 		if err != nil {
 			return nil, err
 		}
-		spans = append(spans, span)
-		// Also consider the best sub-span inside expectedRef if quote is shorter than the full ayah.
-		if len(qTokens) < span.end-span.start {
-			spans = append(spans, c.bestSubSpansInRange(qTokens, span)...)
+		for _, span := range runSpans {
+			spans = append(spans, span)
+			// Also consider the best sub-span inside this contiguous run if quote is shorter.
+			if len(qTokens) < span.end-span.start {
+				spans = append(spans, c.bestSubSpansInRange(qTokens, span)...)
+			}
 		}
 	} else {
 		spans = c.proposeCandidateSpans(qTokens)
@@ -149,7 +155,7 @@ func (c *Corpus) VerifyQuote(quote string, expectedRef string) (*VerifyResult, e
 	seenSpan := make(map[wordSpan]struct{}, len(spans))
 	evals := make([]alignedEvaluation, 0, len(spans))
 	for _, sp := range spans {
-		if sp.start < 0 || sp.end > len(c.Words) || sp.start >= sp.end {
+		if sp.start < 0 || sp.end > len(c.Words) || sp.start >= sp.end || sp.end-sp.start > maxVerifySpanWords {
 			continue
 		}
 		if _, dup := seenSpan[sp]; dup {
@@ -246,11 +252,14 @@ func (c *Corpus) VerifyQuote(quote string, expectedRef string) (*VerifyResult, e
 	endAy := c.Ayahs[best.ayahEndIdx]
 	sm := canonicalSurahs[startAy.Surah-1]
 	canonicalFull := c.joinCanonicalAyahs(best.ayahStartIdx, best.ayahEndIdx)
-	matchedSpanText := c.joinWordSpan(best.span)
 
 	wordStart := c.Words[best.span.start].WordInAy
 	wordEnd := c.Words[best.span.end-1].WordInAy
 	isPartial := best.span.start != startAy.FirstWord || best.span.end != (endAy.FirstWord+len(endAy.Tokens))
+	matchedSpanText := canonicalFull
+	if isPartial {
+		matchedSpanText = c.joinWordSpanWithMarks(best.span)
+	}
 
 	hasSajdah := false
 	for idx := best.ayahStartIdx; idx <= best.ayahEndIdx; idx++ {
@@ -266,12 +275,20 @@ func (c *Corpus) VerifyQuote(quote string, expectedRef string) (*VerifyResult, e
 	}
 
 	trimmedQuote := strings.TrimSpace(quote)
-	exactBytes := status == VerifyStatusExact && (trimmedQuote == canonicalFull || trimmedQuote == matchedSpanText)
+	exactBytes := false
+	if status == VerifyStatusExact {
+		if !isPartial {
+			exactBytes = trimmedQuote == canonicalFull
+		} else {
+			exactBytes = trimmedQuote != "" && strings.Contains(canonicalFull, trimmedQuote)
+		}
+	}
 
 	return &VerifyResult{
 		Status:             status,
 		Grounded:           true,
 		Surah:              startAy.Surah,
+		SurahEnd:           endAy.Surah,
 		AyahStart:          startAy.Ayah,
 		AyahEnd:            endAy.Ayah,
 		VerseKey:           formatSpanVerseKey(startAy, endAy),
@@ -317,26 +334,69 @@ func (c *Corpus) joinCanonicalAyahs(startIdx, endIdx int) string {
 }
 
 func (c *Corpus) joinWordSpan(sp wordSpan) string {
-	parts := make([]string, 0, sp.end-sp.start)
+	return c.joinWordSpanWithMarks(sp)
+}
+
+func (c *Corpus) joinWordSpanWithMarks(sp wordSpan) string {
+	parts := make([]string, 0, (sp.end-sp.start)*2)
 	for i := sp.start; i < sp.end; i++ {
-		parts = append(parts, c.Words[i].Token.Raw)
+		tok := c.Words[i].Token
+		parts = append(parts, tok.Raw)
+		if len(tok.TrailingWaqf) > 0 {
+			for _, w := range tok.TrailingWaqf {
+				parts = append(parts, string(w))
+			}
+		}
+		if tok.HasTrailingSajdah {
+			parts = append(parts, "\u06E9")
+		}
 	}
 	return strings.Join(parts, " ")
 }
 
-func (c *Corpus) wordSpanForRefs(refs []AyahRef) (wordSpan, error) {
-	first, ok := c.Lookup(refs[0].Surah, refs[0].Ayah)
-	if !ok {
-		return wordSpan{}, fmt.Errorf("ayah %s not present in loaded corpus", refs[0].Key())
+// wordSpansForRefs sorts refs into canonical order and groups them into contiguous runs
+// so disjoint refs (e.g. "1:1, 114:6") NEVER bridge intervening verses or blow up DP memory,
+// and unsorted refs (e.g. "2:5, 2:1") are evaluated cleanly.
+func (c *Corpus) wordSpansForRefs(refs []AyahRef) ([]wordSpan, error) {
+	type indexedRef struct {
+		ref   AyahRef
+		gid   int
+		entry AyahEntry
 	}
-	last, ok := c.Lookup(refs[len(refs)-1].Surah, refs[len(refs)-1].Ayah)
-	if !ok {
-		return wordSpan{}, fmt.Errorf("ayah %s not present in loaded corpus", refs[len(refs)-1].Key())
+	items := make([]indexedRef, 0, len(refs))
+	for _, r := range refs {
+		entry, ok := c.Lookup(r.Surah, r.Ayah)
+		if !ok {
+			return nil, fmt.Errorf("ayah %s not present in loaded corpus", r.Key())
+		}
+		gid, err := GlobalAyahIndex(r.Surah, r.Ayah)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, indexedRef{ref: r, gid: gid, entry: entry})
 	}
-	return wordSpan{
-		start: first.FirstWord,
-		end:   last.FirstWord + len(last.Tokens),
-	}, nil
+	sort.Slice(items, func(i, j int) bool { return items[i].gid < items[j].gid })
+
+	var spans []wordSpan
+	runStart := 0
+	for i := 1; i <= len(items); i++ {
+		if i < len(items) && items[i].gid == items[i-1].gid+1 {
+			continue
+		}
+		first := items[runStart].entry
+		last := items[i-1].entry
+		sp := wordSpan{
+			start: first.FirstWord,
+			end:   last.FirstWord + len(last.Tokens),
+		}
+		if sp.end-sp.start > maxVerifySpanWords {
+			return nil, fmt.Errorf("expected_ref contiguous span %s-%s has %d words, exceeding verification limit of %d words",
+				first.VerseKey, last.VerseKey, sp.end-sp.start, maxVerifySpanWords)
+		}
+		spans = append(spans, sp)
+		runStart = i
+	}
+	return spans, nil
 }
 
 func (c *Corpus) bestSubSpansInRange(qTokens []LexicalToken, outer wordSpan) []wordSpan {
@@ -587,6 +647,10 @@ func (c *Corpus) evaluateSpan(qTokens []LexicalToken, sp wordSpan) alignedEvalua
 		diffs        []WordDiff
 	)
 
+	startAy := c.Ayahs[cWords[0].AyahIdx]
+	endAy := c.Ayahs[cWords[n-1].AyahIdx]
+	isPartial := sp.start != startAy.FirstWord || sp.end != (endAy.FirstWord+len(endAy.Tokens))
+
 	for _, op := range ops {
 		switch op.op {
 		case 1:
@@ -615,6 +679,53 @@ func (c *Corpus) evaluateSpan(qTokens []LexicalToken, sp wordSpan) alignedEvalua
 					Canonical: cw.Token.Raw,
 					Detail:    detail,
 				})
+			}
+
+			// Audit Waqf pause signs (U+06D6..U+06DC) and Sajdah prostration mark (۩ U+06E9)
+			// on every word inside the span (and on the final word whenever the match covers
+			// the full ayah boundary, or whenever a mark was explicitly supplied in a partial quote).
+			isSliceEndCut := isPartial && op.ci == n-1
+			if !equalRuneSlices(qt.TrailingWaqf, cw.Token.TrailingWaqf) {
+				if !isSliceEndCut || len(qt.TrailingWaqf) > 0 {
+					detail := "Waqf pause sign differs from canonical Hafs Uthmani"
+					if len(qt.TrailingWaqf) == 0 {
+						detail = "canonical Hafs Uthmani Waqf pause sign omitted from quote"
+					} else if len(cw.Token.TrailingWaqf) == 0 {
+						detail = "unexpected Waqf pause sign not present in canonical Hafs Uthmani"
+					}
+					diffs = append(diffs, WordDiff{
+						WordIndex: op.ci + 1,
+						AyahKey:   c.Ayahs[cw.AyahIdx].VerseKey,
+						AyahWord:  cw.WordInAy,
+						Kind:      "WAQF_MISMATCH",
+						Observed:  string(qt.TrailingWaqf),
+						Canonical: string(cw.Token.TrailingWaqf),
+						Detail:    detail,
+					})
+				}
+			}
+			if qt.HasTrailingSajdah != cw.Token.HasTrailingSajdah {
+				if !isSliceEndCut || qt.HasTrailingSajdah {
+					obsSaj := ""
+					canSaj := ""
+					detail := "Sajdah prostration mark (۩ U+06E9) omitted from canonical verse"
+					if qt.HasTrailingSajdah {
+						obsSaj = "\u06E9"
+						detail = "unexpected Sajdah prostration mark (۩ U+06E9) not present in canonical verse"
+					}
+					if cw.Token.HasTrailingSajdah {
+						canSaj = "\u06E9"
+					}
+					diffs = append(diffs, WordDiff{
+						WordIndex: op.ci + 1,
+						AyahKey:   c.Ayahs[cw.AyahIdx].VerseKey,
+						AyahWord:  cw.WordInAy,
+						Kind:      "SAJDAH_MISMATCH",
+						Observed:  obsSaj,
+						Canonical: canSaj,
+						Detail:    detail,
+					})
+				}
 			}
 		case 2:
 			qt := qTokens[op.qi]
@@ -902,6 +1013,18 @@ func containsContiguousPhrase(docTokens, queryTokens []LexicalToken) bool {
 		}
 	}
 	return false
+}
+
+func equalRuneSlices(a, b []rune) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func absInt(v int) int {

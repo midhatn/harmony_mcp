@@ -32,6 +32,8 @@ const (
 	uthmani1_6   = "ٱهْدِنَا ٱلصِّرَٰطَ ٱلْمُسْتَقِيمَ"
 	uthmani1_7   = "صِرَٰطَ ٱلَّذِينَ أَنْعَمْتَ عَلَيْهِمْ غَيْرِ ٱلْمَغْضُوبِ عَلَيْهِمْ وَلَا ٱلضَّآلِّينَ"
 	uthmani2_1   = "الٓمٓ"
+	uthmani2_5   = "أُو۟لَـٰٓئِكَ عَلَىٰ هُدًى مِّن رَّبِّهِمْ ۖ وَأُو۟لَـٰٓئِكَ هُمُ ٱلْمُفْلِحُونَ"
+	uthmani2_25  = "وَبَشِّرِ ٱلَّذِينَ ءَامَنُوا۟ وَعَمِلُوا۟ ٱلصَّـٰلِحَـٰتِ أَنَّ لَهُمْ جَنَّـٰتٍ تَجْرِى مِن تَحْتِهَا ٱلْأَنْهَـٰرُ ۖ كُلَّمَا رُزِقُوا۟ مِنْهَا مِن ثَمَرَةٍ رِّزْقًا ۙ قَالُوا۟ هَـٰذَا ٱلَّذِى رُزِقْنَا مِن قَبْلُ ۖ وَأُتُوا۟ بِهِۦ مُتَشَـٰبِهًا ۖ وَلَهُمْ فِيهَآ أَزْوَٰجٌ مُّطَهَّرَةٌ ۖ وَهُمْ فِيهَا خَـٰلِدُونَ"
 	uthmani2_255 = "ٱللَّهُ لَآ إِلَـٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ ۚ لَا تَأْخُذُهُۥ سِنَةٌ وَلَا نَوْمٌ ۚ لَّهُۥ مَا فِى ٱلسَّمَـٰوَٰتِ وَمَا فِى ٱلْأَرْضِ ۗ مَن ذَا ٱلَّذِى يَشْفَعُ عِندَهُۥٓ إِلَّا بِإِذْنِهِۦ ۚ يَعْلَمُ مَا بَيْنَ أَيْدِيهِمْ وَمَا خَلْفَهُمْ ۖ وَلَا يُحِيطُونَ بِشَىْءٍ مِّنْ عِلْمِهِۦٓ إِلَّا بِمَا شَآءَ ۚ وَسِعَ كُرْسِيُّهُ ٱلسَّمَـٰوَٰتِ وَٱلْأَرْضَ ۖ وَلَا يَـُٔودُهُۥ حِفْظُهُمَا ۚ وَهُوَ ٱلْعَلِىُّ ٱلْعَظِيمُ"
 	uthmani22_77 = "يَـٰٓأَيُّهَا ٱلَّذِينَ ءَامَنُوا۟ ٱرْكَعُوا۟ وَٱسْجُدُوا۟ وَٱعْبُدُوا۟ رَبَّكُمْ وَٱفْعَلُوا۟ ٱلْخَيْرَ لَعَلَّكُمْ تُفْلِحُونَ ۩"
 	uthmani55_13 = "فَبِأَىِّ ءَالَآءِ رَبِّكُمَا تُكَذِّبَانِ"
@@ -41,6 +43,9 @@ const (
 	uthmani112_2 = "ٱللَّهُ ٱلصَّمَدُ"
 	uthmani112_3 = "لَمْ يَلِدْ وَلَمْ يُولَدْ"
 	uthmani112_4 = "وَلَمْ يَكُن لَّهُۥ كُفُوًا أَحَدٌۢ"
+	uthmani113_5 = "وَمِن شَرِّ حَاسِدٍ إِذَا حَسَدَ"
+	uthmani114_1 = "قُلْ أَعُوذُ بِرَبِّ ٱلنَّاسِ"
+	uthmani114_6 = "مِنَ ٱلْجِنَّةِ وَٱلنَّاسِ"
 )
 
 func buildFixtureCorpus(t *testing.T) *Corpus {
@@ -54,6 +59,8 @@ func buildFixtureCorpus(t *testing.T) *Corpus {
 		{Surah: 1, Ayah: 6, Text: uthmani1_6},
 		{Surah: 1, Ayah: 7, Text: uthmani1_7},
 		{Surah: 2, Ayah: 1, Text: uthmani2_1},
+		{Surah: 2, Ayah: 5, Text: uthmani2_5},
+		{Surah: 2, Ayah: 25, Text: uthmani2_25},
 		{Surah: 2, Ayah: 255, Text: uthmani2_255},
 		{Surah: 22, Ayah: 77, Text: uthmani22_77, HasSajdah: true},
 		{Surah: 55, Ayah: 13, Text: uthmani55_13},
@@ -65,6 +72,9 @@ func buildFixtureCorpus(t *testing.T) *Corpus {
 		{Surah: 112, Ayah: 2, Text: uthmani112_2},
 		{Surah: 112, Ayah: 3, Text: uthmani112_3},
 		{Surah: 112, Ayah: 4, Text: uthmani112_4},
+		{Surah: 113, Ayah: 5, Text: uthmani113_5},
+		{Surah: 114, Ayah: 1, Text: uthmani114_1},
+		{Surah: 114, Ayah: 6, Text: uthmani114_6},
 	}
 	c, err := buildCorpus("TEST_FIXTURE", "Tanzil Uthmani CC BY 3.0", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", recs, LoadOptions{AllowPartial: true})
 	if err != nil {
@@ -398,6 +408,103 @@ func TestVerifyQuoteAyatAlKursiExactTask13ErrorsAndRejectsNonQuran(t *testing.T)
 	}
 }
 
+func TestVerifyQuoteAdversarialExpectedRefWaqfSajdahCrossSurahAndFarsiYeh(t *testing.T) {
+	c := buildFixtureCorpus(t)
+
+	// 1. Disjoint expected_ref ("1:1, 114:6") MUST NOT bridge intervening verses (e.g. 112:1)!
+	resDisjoint, err := c.VerifyQuote(uthmani112_1, "1:1, 114:6")
+	if err != nil {
+		t.Fatalf("VerifyQuote(disjoint expected_ref): %v", err)
+	}
+	if resDisjoint.Status != VerifyStatusNotQuran {
+		t.Fatalf("disjoint expected_ref bypassed into %s (%s)", resDisjoint.Status, resDisjoint.VerseKey)
+	}
+
+	// 2. Unsorted expected_ref ("2:5, 2:1") must evaluate both disjoint ayahs cleanly!
+	resUnsorted, err := c.VerifyQuote(uthmani2_1, "2:5, 2:1")
+	if err != nil {
+		t.Fatalf("VerifyQuote(unsorted expected_ref): %v", err)
+	}
+	if resUnsorted.Status != VerifyStatusExact || resUnsorted.VerseKey != "2:1" {
+		t.Fatalf("unsorted expected_ref failed to match 2:1: %+v", resUnsorted)
+	}
+
+	// 3. Stripping all 8 Waqf marks from 2:255 MUST return MISMATCH_WITH_DIFF (8 WAQF_MISMATCH) & exact_bytes=false!
+	strippedWaqf255 := strings.Map(func(r rune) rune {
+		if isWaqfPauseSign(r) {
+			return -1
+		}
+		return r
+	}, uthmani2_255)
+	resNoWaqf, err := c.VerifyQuote(strippedWaqf255, "2:255")
+	if err != nil {
+		t.Fatalf("VerifyQuote(stripped waqf 2:255): %v", err)
+	}
+	if resNoWaqf.Status != VerifyStatusMismatchDiff || resNoWaqf.ExactBytes || len(resNoWaqf.Diffs) != 8 {
+		t.Fatalf("expected MISMATCH_WITH_DIFF with 8 WAQF_MISMATCH & exact_bytes=false, got status=%s exact_bytes=%v diffs=%d",
+			resNoWaqf.Status, resNoWaqf.ExactBytes, len(resNoWaqf.Diffs))
+	}
+	for _, d := range resNoWaqf.Diffs {
+		if d.Kind != "WAQF_MISMATCH" {
+			t.Fatalf("expected WAQF_MISMATCH diff, got %+v", d)
+		}
+	}
+
+	// 4. Corrupting Waqf La (ۙ U+06D9) -> Waqf Meem (ۘ U+06D8) in 2:25 MUST emit WAQF_MISMATCH!
+	swappedWaqf25 := strings.Replace(uthmani2_25, "\u06D9", "\u06D8", 1)
+	resSwap, err := c.VerifyQuote(swappedWaqf25, "2:25")
+	if err != nil {
+		t.Fatalf("VerifyQuote(swapped waqf 2:25): %v", err)
+	}
+	if resSwap.Status != VerifyStatusMismatchDiff || resSwap.ExactBytes || len(resSwap.Diffs) != 1 ||
+		resSwap.Diffs[0].Kind != "WAQF_MISMATCH" || resSwap.Diffs[0].Observed != "\u06D8" || resSwap.Diffs[0].Canonical != "\u06D9" {
+		t.Fatalf("expected WAQF_MISMATCH (ۘ -> ۙ) on 2:25, got %+v", resSwap)
+	}
+
+	// 5. Stripping Sajdah mark (۩ U+06E9) from 22:77 MUST emit SAJDAH_MISMATCH & exact_bytes=false!
+	strippedSajdah := strings.TrimSpace(strings.ReplaceAll(uthmani22_77, "\u06E9", ""))
+	resNoSajdah, err := c.VerifyQuote(strippedSajdah, "22:77")
+	if err != nil {
+		t.Fatalf("VerifyQuote(stripped sajdah 22:77): %v", err)
+	}
+	if resNoSajdah.Status != VerifyStatusMismatchDiff || resNoSajdah.ExactBytes || len(resNoSajdah.Diffs) != 1 ||
+		resNoSajdah.Diffs[0].Kind != "SAJDAH_MISMATCH" || resNoSajdah.Diffs[0].Canonical != "\u06E9" {
+		t.Fatalf("expected SAJDAH_MISMATCH on 22:77, got %+v", resNoSajdah)
+	}
+	// Verbatim 22:77 with ۩ -> EXACT_MATCH & exact_bytes=true!
+	resExactSajdah, err := c.VerifyQuote(uthmani22_77, "22:77")
+	if err != nil || resExactSajdah.Status != VerifyStatusExact || !resExactSajdah.ExactBytes {
+		t.Fatalf("expected EXACT_MATCH + exact_bytes=true on verbatim 22:77, got %+v err=%v", resExactSajdah, err)
+	}
+	// Outer citation wrapper ﴿...۩ ۝٧٧﴾ -> EXACT_MATCH (citation wrapper allowed) & exact_bytes=false!
+	wrapped2277 := "﴿" + uthmani22_77 + " \u06DD٧٧﴾"
+	resWrapped, err := c.VerifyQuote(wrapped2277, "22:77")
+	if err != nil || resWrapped.Status != VerifyStatusExact || resWrapped.ExactBytes {
+		t.Fatalf("expected EXACT_MATCH + exact_bytes=false on wrapped 22:77, got %+v err=%v", resWrapped, err)
+	}
+
+	// 6. Cross-surah quote (113:5 + 114:1) populates Surah=113, SurahEnd=114, AyahStart=5, AyahEnd=1!
+	crossQuote := uthmani113_5 + " " + uthmani114_1
+	resCross, err := c.VerifyQuote(crossQuote, "")
+	if err != nil {
+		t.Fatalf("VerifyQuote(cross-surah 113:5-114:1): %v", err)
+	}
+	if resCross.Status != VerifyStatusExact || resCross.VerseKey != "113:5-114:1" ||
+		resCross.Surah != 113 || resCross.SurahEnd != 114 || resCross.AyahStart != 5 || resCross.AyahEnd != 1 {
+		t.Fatalf("unexpected cross-surah metadata: %+v", resCross)
+	}
+
+	// 7. Non-Arabic Farsi Yeh (U+06CC) MUST NOT return EXACT_MATCH!
+	farsiYeh11 := strings.Replace(uthmani1_1, "\u064A", "\u06CC", 1)
+	resFarsi, err := c.VerifyQuote(farsiYeh11, "1:1")
+	if err != nil {
+		t.Fatalf("VerifyQuote(farsi yeh 1:1): %v", err)
+	}
+	if resFarsi.Status != VerifyStatusMismatchDiff || len(resFarsi.Diffs) != 1 {
+		t.Fatalf("Farsi Yeh U+06CC must be flagged as MISMATCH_WITH_DIFF, got %+v", resFarsi)
+	}
+}
+
 func TestSearchOfflineBM25AndProtectedSacredWords(t *testing.T) {
 	c := buildFixtureCorpus(t)
 
@@ -660,6 +767,32 @@ func TestRealFull6236AyahCorpusIfConfigured(t *testing.T) {
 	resNonQ, err := c.VerifyQuote("إنما الأعمال بالنيات وإنما لكل امرئ ما نوى", "")
 	if err != nil || resNonQ.Status != VerifyStatusNotQuran {
 		t.Fatalf("expected NOT_QURAN on Hadith across full 6,236 corpus, got %+v err=%v", resNonQ, err)
+	}
+
+	// Adversarial disjoint expected_ref ("1:1, 114:6") MUST fail closed on 112:1 (no full-Quran bridge DoS!).
+	a1121, _ := c.Lookup(112, 1)
+	resDisjoint, err := c.VerifyQuote(a1121.Text, "1:1, 114:6")
+	if err != nil || resDisjoint.Status != VerifyStatusNotQuran {
+		t.Fatalf("expected NOT_QURAN for 112:1 against disjoint expected_ref 1:1,114:6, got %+v err=%v", resDisjoint, err)
+	}
+
+	// Adversarial Waqf corruption on 2:25 (U+06D9 -> U+06D8) & stripped ۩ on 22:77 across full 6,236 corpus!
+	a225, _ := c.Lookup(2, 25)
+	resWaqfSwap, err := c.VerifyQuote(strings.Replace(a225.Text, "\u06D9", "\u06D8", 1), "2:25")
+	if err != nil || resWaqfSwap.Status != VerifyStatusMismatchDiff || resWaqfSwap.ExactBytes {
+		t.Fatalf("expected MISMATCH_WITH_DIFF on 2:25 Waqf swap, got %+v err=%v", resWaqfSwap, err)
+	}
+	resSajdahStrip, err := c.VerifyQuote(strings.TrimSpace(strings.ReplaceAll(a2277.Text, "\u06E9", "")), "22:77")
+	if err != nil || resSajdahStrip.Status != VerifyStatusMismatchDiff || resSajdahStrip.ExactBytes {
+		t.Fatalf("expected MISMATCH_WITH_DIFF on 22:77 stripped Sajdah, got %+v err=%v", resSajdahStrip, err)
+	}
+
+	// Self-verify ALL 6,236 canonical ayahs verbatim with expected_ref -> 6,236/6,236 EXACT_MATCH + exact_bytes=true!
+	for _, ay := range c.Ayahs {
+		vr, vErr := c.VerifyQuote(ay.Text, ay.VerseKey)
+		if vErr != nil || vr.Status != VerifyStatusExact || !vr.ExactBytes || len(vr.Diffs) != 0 {
+			t.Fatalf("self-verify failed on %s: err=%v res=%+v", ay.VerseKey, vErr, vr)
+		}
 	}
 
 	// Round-trip all 6,236 ayahs into HQUR v1 .q4qr pack in temp dir (< 350 KiB) & reload!

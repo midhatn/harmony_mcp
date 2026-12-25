@@ -66,10 +66,16 @@ func IsProtectedSacredWord(skeleton string) bool {
 	return ok
 }
 
+// isWaqfPauseSign reports whether r is a Quranic Waqf pause / Saktah sign (U+06D6..U+06DC,
+// U+0615, U+0617) that must be faithfully preserved and audited during quote verification.
+func isWaqfPauseSign(r rune) bool {
+	return (r >= 0x06D6 && r <= 0x06DC) || r == 0x0615 || r == 0x0617
+}
+
 // isQuranicOrnamentOrWaqf reports whether r is a standalone Quranic pause sign,
 // ayah-end marker, Rub el Hizb, or Sajdah sign.
 func isQuranicOrnamentOrWaqf(r rune) bool {
-	return (r >= 0x06D6 && r <= 0x06DE) || r == 0x06E9 || r == 0x0615 || r == 0x0617
+	return isWaqfPauseSign(r) || r == 0x06DD || r == 0x06DE || r == 0x06E9
 }
 
 // isArabicDigitOrQuote reports decorative brackets, quotes, punctuation, and Arabic/ASCII digits
@@ -112,26 +118,31 @@ func isArabicBaseLetter(r rune) bool {
 }
 
 // LexicalToken holds one extracted Arabic lexical word alongside its verbatim original
-// token form and dual normalized skeletons.
+// token form, dual normalized skeletons, and any immediately trailing Waqf pause signs
+// (U+06D6..U+06DC) or Sajdah prostration mark (۩ U+06E9).
 type LexicalToken struct {
-	Raw             string // verbatim word (outer quotes/trailing standalone ornaments trimmed)
-	CanonicalKey    string // mark-order-normalized exact letter+harakah key
-	UthmaniSkeleton string // consonant skeleton preserving Uthmani rasm
-	ImlaeiSkeleton  string // modern Imla'ei orthographic skeleton (expanding dagger alif etc.)
+	Raw               string // verbatim lexical word (outer citation wrappers & trailing standalone ornaments trimmed)
+	CanonicalKey      string // mark-order-normalized exact letter+harakah key
+	UthmaniSkeleton   string // consonant skeleton preserving Uthmani rasm
+	ImlaeiSkeleton    string // modern Imla'ei orthographic skeleton (expanding dagger alif etc.)
+	TrailingWaqf      []rune // ordered trailing Waqf/Saktah signs immediately following this word
+	HasTrailingSajdah bool   // true if ۩ (U+06E9) immediately follows this word
 }
 
 // ExtractLexicalTokens splits an Arabic/Quranic string into lexical word tokens,
-// cleanly separating standalone Waqf pause signs (U+06D6..U+06DC), End-of-Ayah (U+06DD),
-// Rub el Hizb (U+06DE), Sajdah (U+06E9), brackets (﴿ ﴾), and verse numbers while preserving
-// every letter and harakah inside each lexical word verbatim.
+// attaching standalone or word-trailing Waqf pause signs (U+06D6..U+06DC) and Sajdah
+// marks (۩ U+06E9) to their preceding lexical word for exact fidelity auditing while
+// cleanly ignoring outer citation wrappers (﴿ ﴾ « »), End-of-Ayah (۝ U+06DD),
+// Rub el Hizb (۞ U+06DE), and verse digits.
 func ExtractLexicalTokens(text string) []LexicalToken {
-	// Replace enclosing quotation brackets and U+06DD + digits separators with spaces
+	// Replace enclosing quotation brackets and citation ornament markers (۝, ۞) with spaces
 	// so quotes like "﴿ٱللَّهُ ... ۝٢٥٥﴾" split cleanly without fusing words.
+	// Keep Waqf signs (U+06D6..U+06DC) and Sajdah (۩ U+06E9) intact for auditing!
 	var cleaned strings.Builder
 	cleaned.Grow(len(text))
 	for _, r := range text {
 		switch {
-		case r == '﴿' || r == '﴾' || r == '«' || r == '»' || r == 0x06DD || r == 0x06DE || r == 0x06E9:
+		case r == '﴿' || r == '﴾' || r == '«' || r == '»' || r == 0x06DD || r == 0x06DE:
 			cleaned.WriteByte(' ')
 		case unicode.IsSpace(r):
 			cleaned.WriteByte(' ')
@@ -143,17 +154,34 @@ func ExtractLexicalTokens(text string) []LexicalToken {
 	rawFields := strings.Fields(cleaned.String())
 	tokens := make([]LexicalToken, 0, len(rawFields))
 	for _, raw := range rawFields {
-		// Trim outer punctuation, digits, and trailing/leading pause ornaments
-		// (NEVER stripping mid-word marks like U+06DC in وَيَبْصُۜطُ).
-		trimmed := trimOuterNonLexical(raw)
+		if !containsArabicBaseLetter(raw) {
+			// Standalone Waqf pause sign(s) or Sajdah (۩) token attaches to the preceding lexical word.
+			if len(tokens) > 0 {
+				for _, r := range raw {
+					switch {
+					case isWaqfPauseSign(r):
+						tokens[len(tokens)-1].TrailingWaqf = append(tokens[len(tokens)-1].TrailingWaqf, r)
+					case r == 0x06E9:
+						tokens[len(tokens)-1].HasTrailingSajdah = true
+					}
+				}
+			}
+			continue
+		}
+
+		// Trim outer punctuation, digits, and trailing/leading pause ornaments, capturing
+		// trailing Waqf/Sajdah marks (NEVER stripping mid-word marks like U+06DC in وَيَبْصُۜطُ).
+		trimmed, trailingWaqf, hasSajdah := trimOuterNonLexicalAndCaptureMarks(raw)
 		if trimmed == "" || !containsArabicBaseLetter(trimmed) {
 			continue
 		}
 		tok := LexicalToken{
-			Raw:             trimmed,
-			CanonicalKey:    CanonicalHarakahKey(trimmed),
-			UthmaniSkeleton: UthmaniSkeleton(trimmed),
-			ImlaeiSkeleton:  ImlaeiSkeleton(trimmed),
+			Raw:               trimmed,
+			CanonicalKey:      CanonicalHarakahKey(trimmed),
+			UthmaniSkeleton:   UthmaniSkeleton(trimmed),
+			ImlaeiSkeleton:    ImlaeiSkeleton(trimmed),
+			TrailingWaqf:      trailingWaqf,
+			HasTrailingSajdah: hasSajdah,
 		}
 		if tok.UthmaniSkeleton == "" {
 			continue
@@ -163,20 +191,32 @@ func ExtractLexicalTokens(text string) []LexicalToken {
 	return tokens
 }
 
-func trimOuterNonLexical(s string) string {
+func trimOuterNonLexicalAndCaptureMarks(s string) (trimmed string, trailingWaqf []rune, hasSajdah bool) {
 	runes := []rune(s)
 	start := 0
 	for start < len(runes) && (isArabicDigitOrQuote(runes[start]) || isQuranicOrnamentOrWaqf(runes[start])) {
 		start++
 	}
 	end := len(runes)
+	var revWaqf []rune
 	for end > start && (isArabicDigitOrQuote(runes[end-1]) || isQuranicOrnamentOrWaqf(runes[end-1])) {
+		r := runes[end-1]
+		if isWaqfPauseSign(r) {
+			revWaqf = append(revWaqf, r)
+		} else if r == 0x06E9 {
+			hasSajdah = true
+		}
 		end--
 	}
-	if start >= end {
-		return ""
+	if len(revWaqf) > 1 {
+		for l, r := 0, len(revWaqf)-1; l < r; l, r = l+1, r-1 {
+			revWaqf[l], revWaqf[r] = revWaqf[r], revWaqf[l]
+		}
 	}
-	return string(runes[start:end])
+	if start >= end {
+		return "", revWaqf, hasSajdah
+	}
+	return string(runes[start:end]), revWaqf, hasSajdah
 }
 
 func containsArabicBaseLetter(s string) bool {
@@ -189,14 +229,14 @@ func containsArabicBaseLetter(s string) bool {
 }
 
 // CanonicalHarakahKey returns a canonical letter-for-letter, harakah-for-harakah comparison key.
-// It NEVER drops vowels, shadda, sukun, tanween, dagger alif, hamzat wasl, maddah, or silent zeros.
+// It NEVER drops vowels, shadda, sukun, tanween, dagger alif, hamzat wasl, maddah, or silent zeros,
+// and NEVER folds non-Arabic Farsi Yeh (U+06CC) to Arabic Yeh (U+064A).
 // It normalizes ONLY:
 //  1. Combining mark order on the same base letter (so Unicode NFC Fatha+Shadda and Arabic
 //     keyboard/Tanzil Shadda+Fatha match identically when the exact same marks are present).
 //  2. Uthmani sukun (U+06E1) <-> standard Arabic sukun (U+0652).
 //  3. Decorative Tatweel carrier U+0640 ONLY when immediately carrying U+0670 Dagger Alif
 //     (preserving U+0640 when carrying Hamza U+0654/U+0655 as in يَـُٔودُهُۥ).
-//  4. Farsi Yeh (U+06CC) -> Arabic Yeh (U+064A) only if visually identical, keeping ى (U+0649) distinct!
 func CanonicalHarakahKey(word string) string {
 	runes := []rune(word)
 	var b strings.Builder
@@ -235,9 +275,6 @@ func CanonicalHarakahKey(word string) string {
 			continue
 		}
 		flushMarks()
-		if r == 0x06CC {
-			r = 0x064A
-		}
 		b.WriteRune(r)
 	}
 	flushMarks()
@@ -538,17 +575,15 @@ func bestSkeletonEditDistance(q, c LexicalToken) (int, int) {
 }
 
 // baseConsonantsOnly strips all combining diacritics and Tatweel while keeping exact
-// Arabic base letters (including distinguishing ٱ vs ا, أ vs ا, ى vs ي, ة vs ه) so
-// letter-level vs harakah-level mismatches are classified accurately.
+// Arabic base letters (including distinguishing ٱ vs ا, أ vs ا, ى vs ي, ة vs ه, and
+// non-Arabic Farsi Yeh U+06CC vs Arabic Yeh U+064A) so letter-level vs harakah-level
+// mismatches are classified accurately.
 func baseConsonantsOnly(word string) string {
 	var b strings.Builder
 	b.Grow(len(word))
 	for _, r := range word {
 		if isArabicDiacriticOrMark(r) || r == 0x0640 || isQuranicOrnamentOrWaqf(r) || unicode.IsSpace(r) {
 			continue
-		}
-		if r == 0x06CC {
-			r = 0x064A
 		}
 		b.WriteRune(r)
 	}
