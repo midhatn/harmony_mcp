@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1164,6 +1165,256 @@ func TestAutoRTLArabicScriptDetectionAndExplicitOverride(t *testing.T) {
 	_ = dz3.Close()
 	if strings.Contains(string(enDocXML), `<w:bidi/>`) || strings.Contains(string(enDocXML), `<w:rtl/>`) {
 		t.Fatalf("expected pure English docx to omit RTL tags, got: %s", string(enDocXML))
+	}
+}
+
+func TestSecuritySpoofedCompressedSizeDuplicateEntriesADSAndOutputBounds(t *testing.T) {
+	root := t.TempDir()
+	sess, _ := setupOfficeTestSession(t, config.ProfileFull, []string{root}, nil)
+
+	// 1. Spoofed CompressedSize64 in ZIP central directory must be rejected even if header ratio claims 1:1.
+	spoofPath := filepath.Join(root, "spoofed_csize.docx")
+	bombPayload := bytes.Repeat([]byte("A"), 512*1024)
+	var rawBuf bytes.Buffer
+	zw := zip.NewWriter(&rawBuf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := w.Write(bombPayload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	zipBytes := rawBuf.Bytes()
+	// Patch central directory header CompressedSize (offset +20 from PK\x01\x02) to match 512 KiB.
+	cdSig := []byte{0x50, 0x4b, 0x01, 0x02}
+	cdIdx := bytes.Index(zipBytes, cdSig)
+	if cdIdx < 0 || cdIdx+24 > len(zipBytes) {
+		t.Fatalf("central directory signature not found")
+	}
+	binary.LittleEndian.PutUint32(zipBytes[cdIdx+20:cdIdx+24], uint32(len(bombPayload)))
+	if err := os.WriteFile(spoofPath, zipBytes, 0o644); err != nil {
+		t.Fatalf("write spoofed zip: %v", err)
+	}
+	if _, err := openSafeZip(spoofPath, defaultZipLimits); !errors.Is(err, ErrZipBomb) {
+		t.Fatalf("expected ErrZipBomb for spoofed CompressedSize64 > archive size, got %v", err)
+	}
+
+	// 2. Padded archive + spoofed CompressedSize64 <= archive size: exact deflate byte counter catches true 500:1+ ratio!
+	paddedSpoofPath := filepath.Join(root, "padded_spoof.docx")
+	var padBuf bytes.Buffer
+	pzw := zip.NewWriter(&padBuf)
+	// First write an uncompressed 128 KiB padding entry so archive size > 128 KiB.
+	padData := make([]byte, 128*1024)
+	for i := range padData {
+		padData[i] = byte((i*73 + 19) & 0xFF)
+	}
+	pw, _ := pzw.CreateHeader(&zip.FileHeader{Name: "media/pad.bin", Method: zip.Store})
+	_, _ = pw.Write(padData)
+	bw, _ := pzw.CreateHeader(&zip.FileHeader{Name: "word/document.xml", Method: zip.Deflate})
+	_, _ = bw.Write(bytes.Repeat([]byte("Z"), 256*1024))
+	_ = pzw.Close()
+	paddedBytes := padBuf.Bytes()
+	// Locate second CD header (word/document.xml) and spoof its CompressedSize to 20 KiB (within archive size, header ratio 12:1 < 100:1, true ratio > 900:1!).
+	firstCD := bytes.Index(paddedBytes, cdSig)
+	secondCD := bytes.Index(paddedBytes[firstCD+4:], cdSig)
+	if firstCD < 0 || secondCD < 0 {
+		t.Fatalf("expected two CD headers")
+	}
+	secondCD += firstCD + 4
+	binary.LittleEndian.PutUint32(paddedBytes[secondCD+20:secondCD+24], 20*1024)
+	if err := os.WriteFile(paddedSpoofPath, paddedBytes, 0o644); err != nil {
+		t.Fatalf("write padded spoof zip: %v", err)
+	}
+	if z, err := openSafeZip(paddedSpoofPath, defaultZipLimits); err == nil {
+		_, rErr := z.readEntry("word/document.xml")
+		_ = z.Close()
+		if !errors.Is(rErr, ErrZipBomb) {
+			t.Fatalf("expected ErrZipBomb from exact compressed-byte accounting on padded spoof, got %v", rErr)
+		}
+	} else if !errors.Is(err, ErrZipBomb) {
+		t.Fatalf("expected ErrZipBomb on padded spoof zip, got %v", err)
+	}
+
+	// 2b. Overlapping ZIP entries sharing the same compressed payload inside a padded archive must be rejected.
+	overlapPath := filepath.Join(root, "overlapping_entries.docx")
+	var ovBuf bytes.Buffer
+	ozw := zip.NewWriter(&ovBuf)
+	ow1, _ := ozw.CreateHeader(&zip.FileHeader{Name: "word/a.xml", Method: zip.Deflate})
+	_, _ = ow1.Write(bytes.Repeat([]byte("X"), 8192))
+	ow2, _ := ozw.CreateHeader(&zip.FileHeader{Name: "word/b.xml", Method: zip.Deflate})
+	_, _ = ow2.Write(bytes.Repeat([]byte("Y"), 8192))
+	_ = ozw.Close()
+	ovBytes := ovBuf.Bytes()
+	ovCD1 := bytes.Index(ovBytes, cdSig)
+	ovCD2 := bytes.Index(ovBytes[ovCD1+4:], cdSig)
+	if ovCD1 < 0 || ovCD2 < 0 {
+		t.Fatalf("expected two CD headers for overlap test")
+	}
+	ovCD2 += ovCD1 + 4
+	// Point entry 2's local header offset (+42 from PK\x01\x02) to entry 1's offset (0) so payloads overlap.
+	binary.LittleEndian.PutUint32(ovBytes[ovCD2+42:ovCD2+46], 0)
+	if err := os.WriteFile(overlapPath, ovBytes, 0o644); err != nil {
+		t.Fatalf("write overlap zip: %v", err)
+	}
+	if _, err := openSafeZip(overlapPath, defaultZipLimits); !errors.Is(err, ErrZipBomb) {
+		t.Fatalf("expected ErrZipBomb for overlapping zip entry payloads, got %v", err)
+	}
+
+	// 3. Duplicate case-insensitive ZIP entry names must be rejected (prevents shadowing).
+	dupPath := filepath.Join(root, "duplicate_entries.docx")
+	writeRawZipWithArbitraryNames(t, dupPath, []struct {
+		name string
+		mode os.FileMode
+		data []byte
+	}{
+		{name: "word/document.xml", data: []byte("<a/>")},
+		{name: "WORD/Document.XML", data: []byte("<b/>")},
+	})
+	if _, err := openSafeZip(dupPath, defaultZipLimits); !errors.Is(err, ErrZipSlip) {
+		t.Fatalf("expected ErrZipSlip for duplicate case-insensitive zip entries, got %v", err)
+	}
+
+	// 4. Windows NTFS Alternate Data Stream (ADS) and invalid colons must be rejected.
+	for _, adsPath := range []string{
+		filepath.Join(root, "secret.txt:evil.docx"),
+		`C:\workspace\secret.txt:hidden.xlsx`,
+		"secret.txt:evil.pptx",
+		"C:relative.docx",
+	} {
+		msg := callOfficeToolExpectError(t, sess, "office_read", map[string]any{"path": adsPath})
+		if !strings.Contains(msg, "colon") && !strings.Contains(msg, "alternate data stream") && !strings.Contains(msg, "permitted") {
+			t.Fatalf("expected ADS/colon rejection for %q, got %q", adsPath, msg)
+		}
+		callOfficeToolExpectError(t, sess, "office_create", map[string]any{"path": adsPath, "paragraphs": []string{"x"}})
+	}
+
+	// 5. Invalid value_type=number / value_type=bool / unknown value_type must fail instead of emitting corrupt xlsx XML.
+	numXlsx := filepath.Join(root, "num_validate.xlsx")
+	callOfficeTool[officeCreateOutput](t, sess, "office_create", map[string]any{
+		"path": numXlsx,
+		"rows": [][]string{{"Val"}, {"10"}},
+	})
+	for _, badVal := range []string{"abc", "", "NaN", "Inf"} {
+		msg := callOfficeToolExpectError(t, sess, "office_edit", map[string]any{
+			"path":       numXlsx,
+			"action":     "set_cell",
+			"cell":       "A2",
+			"value":      badVal,
+			"value_type": "number",
+		})
+		if !strings.Contains(msg, "invalid numeric value") {
+			t.Fatalf("expected invalid numeric value error for %q, got %q", badVal, msg)
+		}
+	}
+	callOfficeToolExpectError(t, sess, "office_edit", map[string]any{
+		"path":       numXlsx,
+		"action":     "set_cell",
+		"cell":       "A2",
+		"value":      "maybe",
+		"value_type": "bool",
+	})
+	callOfficeToolExpectError(t, sess, "office_edit", map[string]any{
+		"path":       numXlsx,
+		"action":     "set_cell",
+		"cell":       "A2",
+		"value":      "42",
+		"value_type": "unknown_type",
+	})
+	// Valid numeric & bool overrides succeed.
+	callOfficeTool[officeEditOutput](t, sess, "office_edit", map[string]any{
+		"path":       numXlsx,
+		"action":     "set_cell",
+		"cell":       "A2",
+		"value":      " -3.14159 ",
+		"value_type": "number",
+	})
+	callOfficeTool[officeEditOutput](t, sess, "office_edit", map[string]any{
+		"path":       numXlsx,
+		"action":     "set_cell",
+		"cell":       "B2",
+		"value":      "true",
+		"value_type": "bool",
+	})
+
+	// 6. Strict MaxOutputBytes bounding on large first paragraph, large first table, large first xlsx row, and large first pptx slide.
+	tinyCfg := config.DefaultConfig().Policy
+	tinyCfg.AuditLogPath = ""
+	tinyCfg.MaxOutputBytes = 256
+	tinyCfg.AllowedPaths = []string{root}
+	tinyPol, err := policy.New(tinyCfg)
+	if err != nil {
+		t.Fatalf("policy.New tiny: %v", err)
+	}
+	t.Cleanup(func() { _ = tinyPol.Close() })
+	tinySrv := mcp.NewServer(&mcp.Implementation{Name: "office-tiny", Version: "1.3.0"}, nil)
+	Register(tinySrv, tools.Dependencies{
+		Policy:    tinyPol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Registry:  tools.NewRegistry(),
+		Tracker:   tools.NewExecutionTracker(),
+	})
+	ct, st := mcp.NewInMemoryTransports()
+	_, _ = tinySrv.Connect(context.Background(), st, nil)
+	tinyClient := mcp.NewClient(&mcp.Implementation{Name: "office-tiny-client", Version: "1.3.0"}, nil)
+	tinySess, err := tinyClient.Connect(context.Background(), ct, nil)
+	if err != nil {
+		t.Fatalf("tiny client connect: %v", err)
+	}
+	t.Cleanup(func() { _ = tinySess.Close() })
+
+	bigArabic := strings.Repeat("مرحبا_العالم_", 100) // ~2.5 KB UTF-8
+
+	// 6a. Large first paragraph in .docx returns UTF-8 truncated prefix (NOT empty!).
+	bigParaDoc := filepath.Join(root, "big_para.docx")
+	callOfficeTool[officeCreateOutput](t, sess, "office_create", map[string]any{
+		"path":       bigParaDoc,
+		"paragraphs": []string{bigArabic},
+	})
+	rdBigPara := callOfficeTool[officeReadOutput](t, tinySess, "office_read", map[string]any{"path": bigParaDoc})
+	if !rdBigPara.Truncated || len(rdBigPara.Docx.Paragraphs) != 1 || rdBigPara.Docx.Paragraphs[0].Text == "" || !utf8.ValidString(rdBigPara.Docx.Paragraphs[0].Text) || len(rdBigPara.Docx.Paragraphs[0].Text) > 300 {
+		t.Fatalf("expected non-empty UTF-8 bounded first paragraph, got %+v", rdBigPara)
+	}
+
+	// 6b. Large first table in .docx must NOT bypass MaxOutputBytes in StructuredContent.
+	bigTblDoc := filepath.Join(root, "big_tbl.docx")
+	callOfficeTool[officeCreateOutput](t, sess, "office_create", map[string]any{
+		"path":   bigTblDoc,
+		"tables": [][][]string{{{bigArabic, bigArabic}}},
+	})
+	rdBigTbl := callOfficeTool[officeReadOutput](t, tinySess, "office_read", map[string]any{"path": bigTblDoc})
+	rawBigTbl, _ := json.Marshal(rdBigTbl)
+	if !rdBigTbl.Truncated || len(rawBigTbl) > 1024 {
+		t.Fatalf("docx large first table bypassed MaxOutputBytes: truncated=%v jsonLen=%d", rdBigTbl.Truncated, len(rawBigTbl))
+	}
+
+	// 6c. Large first row in .xlsx must NOT bypass MaxOutputBytes in StructuredContent.
+	bigXlsx := filepath.Join(root, "big_row.xlsx")
+	callOfficeTool[officeCreateOutput](t, sess, "office_create", map[string]any{
+		"path": bigXlsx,
+		"rows": [][]string{{bigArabic, bigArabic}},
+	})
+	rdBigXlsx := callOfficeTool[officeReadOutput](t, tinySess, "office_read", map[string]any{"path": bigXlsx})
+	rawBigXlsx, _ := json.Marshal(rdBigXlsx)
+	if !rdBigXlsx.Truncated || len(rawBigXlsx) > 1024 || !utf8.ValidString(rdBigXlsx.Xlsx.Rows[0][0]) {
+		t.Fatalf("xlsx large first row bypassed MaxOutputBytes: truncated=%v jsonLen=%d", rdBigXlsx.Truncated, len(rawBigXlsx))
+	}
+
+	// 6d. Large first slide in .pptx must NOT bypass MaxOutputBytes in StructuredContent.
+	bigPptx := filepath.Join(root, "big_slide.pptx")
+	callOfficeTool[officeCreateOutput](t, sess, "office_create", map[string]any{
+		"path": bigPptx,
+		"slides": []map[string]any{
+			{"title": bigArabic, "body": []string{bigArabic}, "notes": bigArabic},
+		},
+	})
+	rdBigPptx := callOfficeTool[officeReadOutput](t, tinySess, "office_read", map[string]any{"path": bigPptx})
+	rawBigPptx, _ := json.Marshal(rdBigPptx)
+	if !rdBigPptx.Truncated || len(rawBigPptx) > 1024 || !utf8.ValidString(rdBigPptx.Pptx.Slides[0].Title) {
+		t.Fatalf("pptx large first slide bypassed MaxOutputBytes: truncated=%v jsonLen=%d", rdBigPptx.Truncated, len(rawBigPptx))
 	}
 }
 

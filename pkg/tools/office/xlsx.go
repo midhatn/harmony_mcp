@@ -661,32 +661,62 @@ func readXlsx(z *safeZipArchive, sheetQuery, rangeQuery string, startIdx, endIdx
 	}
 
 	var plain strings.Builder
-	usedBytes := 0
+	rem := maxBytes
 	formulas := make(map[string]string)
 
 	if r2 >= r1 && c2 >= c1 {
+		stopRows := false
 		for r := r1; r <= r2; r++ {
-			rowVals := make([]string, 0, c2-c1+1)
-			rowMap := sd.Cells[r]
-			rowCost := 0
-			for c := c1; c <= c2; c++ {
-				cell := rowMap[c]
-				rowVals = append(rowVals, cell.Value)
-				rowCost += len(cell.Value) + 1
-				if cell.Formula != "" {
-					formulas[cell.Ref] = cell.Formula
-				}
-			}
-			if maxBytes > 0 && usedBytes+rowCost > maxBytes && len(res.Rows) > 0 {
+			if maxBytes > 0 && rem <= 0 {
 				truncated = true
 				break
 			}
-			res.Rows = append(res.Rows, rowVals)
-			usedBytes += rowCost
-			if plain.Len() > 0 {
-				plain.WriteByte('\n')
+			rowVals := make([]string, 0, c2-c1+1)
+			rowMap := sd.Cells[r]
+			for c := c1; c <= c2; c++ {
+				cell := rowMap[c]
+				val := cell.Value
+				if maxBytes > 0 {
+					if rem <= 0 {
+						truncated = true
+						stopRows = true
+						break
+					}
+					if len(val) > rem {
+						val = policy.TruncateUTF8Bytes(val, rem, "...(truncated)")
+						rowVals = append(rowVals, val)
+						rem = 0
+						truncated = true
+						stopRows = true
+						break
+					}
+					rem -= len(val) + 1
+				}
+				rowVals = append(rowVals, val)
+				if cell.Formula != "" {
+					fVal := cell.Formula
+					if maxBytes > 0 {
+						if len(fVal) > rem {
+							fVal = policy.TruncateUTF8Bytes(fVal, rem, "...(truncated)")
+							rem = 0
+							truncated = true
+						} else {
+							rem -= len(fVal) + 1
+						}
+					}
+					formulas[cell.Ref] = fVal
+				}
 			}
-			plain.WriteString(strings.Join(rowVals, "\t"))
+			if len(rowVals) > 0 {
+				res.Rows = append(res.Rows, rowVals)
+				if plain.Len() > 0 {
+					plain.WriteByte('\n')
+				}
+				plain.WriteString(strings.Join(rowVals, "\t"))
+			}
+			if stopRows {
+				break
+			}
 		}
 	}
 	if len(formulas) > 0 {
@@ -725,7 +755,7 @@ func isStrictExcelNumber(s string) bool {
 	return true
 }
 
-func buildXlsxCellXML(ref, value, valueType, formula, style string) string {
+func buildXlsxCellXML(ref, value, valueType, formula, style string) (string, error) {
 	var b strings.Builder
 	b.WriteString(`<c r="`)
 	b.WriteString(ref)
@@ -742,21 +772,35 @@ func buildXlsxCellXML(ref, value, valueType, formula, style string) string {
 		if fExpr == "" {
 			fExpr = strings.TrimPrefix(value, "=")
 		}
+		if strings.TrimSpace(fExpr) == "" {
+			return "", errors.New("formula cannot be empty when value_type=formula")
+		}
 		b.WriteString(`><f>`)
 		b.WriteString(xmlEscapeText(fExpr))
 		b.WriteString(`</f></c>`)
-		return b.String()
+		return b.String(), nil
 	}
 
 	switch vt {
 	case "number":
+		trimmed := strings.TrimSpace(value)
+		f, err := strconv.ParseFloat(trimmed, 64)
+		if trimmed == "" || err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("invalid numeric value %q for value_type=number", value)
+		}
 		b.WriteString(`><v>`)
-		b.WriteString(xmlEscapeText(strings.TrimSpace(value)))
+		b.WriteString(xmlEscapeText(trimmed))
 		b.WriteString(`</v></c>`)
 	case "bool":
-		bv := "0"
-		if strings.EqualFold(strings.TrimSpace(value), "true") || strings.TrimSpace(value) == "1" {
+		trimmed := strings.TrimSpace(value)
+		var bv string
+		switch {
+		case strings.EqualFold(trimmed, "true") || trimmed == "1":
 			bv = "1"
+		case strings.EqualFold(trimmed, "false") || trimmed == "0":
+			bv = "0"
+		default:
+			return "", fmt.Errorf("invalid boolean value %q for value_type=bool (expected true, false, 1, or 0)", value)
 		}
 		b.WriteString(` t="b"><v>`)
 		b.WriteString(bv)
@@ -765,7 +809,7 @@ func buildXlsxCellXML(ref, value, valueType, formula, style string) string {
 		b.WriteString(` t="inlineStr"><is><t xml:space="preserve">`)
 		b.WriteString(xmlEscapeText(value))
 		b.WriteString(`</t></is></c>`)
-	default: // "auto" or ""
+	case "", "auto":
 		if isStrictExcelNumber(value) {
 			b.WriteString(`><v>`)
 			b.WriteString(xmlEscapeText(value))
@@ -775,8 +819,10 @@ func buildXlsxCellXML(ref, value, valueType, formula, style string) string {
 			b.WriteString(xmlEscapeText(value))
 			b.WriteString(`</t></is></c>`)
 		}
+	default:
+		return "", fmt.Errorf("unsupported value_type %q: expected auto, string, number, bool, or formula", valueType)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func buildXlsxWorksheetXML(rows [][]string, rtl bool) []byte {
@@ -805,7 +851,8 @@ func buildXlsxWorksheetXML(rows [][]string, rtl bool) []byte {
 		b.WriteString(fmt.Sprintf(`<row r="%d">`, rowNum))
 		for cIdx, val := range row {
 			ref := formatCellRef(cIdx+1, rowNum)
-			b.WriteString(buildXlsxCellXML(ref, val, "auto", "", ""))
+			cellXML, _ := buildXlsxCellXML(ref, val, "auto", "", "")
+			b.WriteString(cellXML)
 		}
 		b.WriteString(`</row>`)
 	}
@@ -1100,7 +1147,10 @@ func editXlsx(absPath string, in officeEditInput, limits zipLimits) (int, int, s
 			val = in.Text
 		}
 		ref := formatCellRef(col, row)
-		cellXML := buildXlsxCellXML(ref, val, in.ValueType, in.Formula, existingStyle)
+		cellXML, err := buildXlsxCellXML(ref, val, in.ValueType, in.Formula, existingStyle)
+		if err != nil {
+			return 0, 0, "", err
+		}
 		rowObj.Cells[col] = rawXlsxCell{Col: col, Style: existingStyle, Raw: []byte(cellXML)}
 		if row > maxRow {
 			maxRow = row
@@ -1145,9 +1195,10 @@ func editXlsx(absPath string, in officeEditInput, limits zipLimits) (int, int, s
 		for i, val := range in.Values {
 			col := i + 1
 			ref := formatCellRef(col, nextRow)
+			cellXML, _ := buildXlsxCellXML(ref, val, "auto", "", "")
 			rowObj.Cells[col] = rawXlsxCell{
 				Col: col,
-				Raw: []byte(buildXlsxCellXML(ref, val, "auto", "", "")),
+				Raw: []byte(cellXML),
 			}
 			if col > maxCol {
 				maxCol = col

@@ -5,14 +5,17 @@ package office
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -90,8 +93,32 @@ func hasDotDotSegment(rawPath string) bool {
 	return false
 }
 
-// resolveOfficePath validates extension, rejects raw ".." traversal & control characters,
-// enforces Harmony's policy.CheckPath workspace sandbox (allowed_paths, denied_paths,
+// hasInvalidColon rejects ':' anywhere outside a valid leading Windows drive prefix
+// (e.g. "C:\" or "C:/"), blocking Windows NTFS Alternate Data Streams such as
+// "C:\workspace\secret.txt:evil.docx" and drive-relative paths like "C:foo.docx".
+func hasInvalidColon(rawPath string) bool {
+	first := strings.IndexByte(rawPath, ':')
+	if first < 0 {
+		return false
+	}
+	if first != 1 {
+		return true
+	}
+	drive := rawPath[0]
+	if !((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) {
+		return true
+	}
+	if strings.IndexByte(rawPath[2:], ':') >= 0 {
+		return true
+	}
+	if len(rawPath) < 3 || (rawPath[2] != '\\' && rawPath[2] != '/') {
+		return true
+	}
+	return false
+}
+
+// resolveOfficePath validates extension, rejects raw ".." traversal, NTFS ADS colons & control
+// characters, enforces Harmony's policy.CheckPath workspace sandbox (allowed_paths, denied_paths,
 // readonly profile, kill-switch, and symlink/junction ancestor resolution), and blocks
 // leaf symlink writes or symlink escapes.
 func resolveOfficePath(pol *policy.Engine, rawPath string, write bool) (absPath string, format string, err error) {
@@ -101,6 +128,9 @@ func resolveOfficePath(pol *policy.Engine, rawPath string, write bool) (absPath 
 	}
 	if strings.ContainsAny(trimmed, "\x00\r\n") {
 		return "", "", fmt.Errorf("%w: path contains forbidden control character", ErrPathTraversal)
+	}
+	if hasInvalidColon(trimmed) {
+		return "", "", fmt.Errorf("%w: %q contains forbidden colon or NTFS alternate data stream", ErrPathTraversal, rawPath)
 	}
 	if hasDotDotSegment(trimmed) {
 		return "", "", fmt.Errorf("%w: %q contains parent directory traversal (..)", ErrPathTraversal, rawPath)
@@ -261,15 +291,58 @@ func openSafeZip(absPath string, limits zipLimits) (*safeZipArchive, error) {
 	files := make(map[string]*zip.File, len(rc.File))
 	lower := make(map[string]*zip.File, len(rc.File))
 	var declaredTotal uint64
+	var declaredCompressedTotal uint64
+	archiveSize := uint64(info.Size())
+
+	type byteRange struct {
+		start uint64
+		end   uint64
+		name  string
+	}
+	ranges := make([]byteRange, 0, len(rc.File))
 
 	for _, f := range rc.File {
 		if err := validateZipEntryName(f.Name); err != nil {
 			_ = rc.Close()
 			return nil, err
 		}
+		lowerKey := strings.ToLower(f.Name)
+		if _, dup := lower[lowerKey]; dup {
+			_ = rc.Close()
+			return nil, fmt.Errorf("%w: duplicate zip entry %q rejected", ErrZipSlip, f.Name)
+		}
 		if f.Mode()&os.ModeSymlink != 0 {
 			_ = rc.Close()
 			return nil, fmt.Errorf("%w: symbolic link entry %q rejected", ErrZipSlip, f.Name)
+		}
+		if f.CompressedSize64 > archiveSize {
+			_ = rc.Close()
+			return nil, fmt.Errorf("%w: entry %q compressed size %d exceeds archive size %d", ErrZipBomb, f.Name, f.CompressedSize64, archiveSize)
+		}
+		if declaredCompressedTotal > ^uint64(0)-f.CompressedSize64 {
+			_ = rc.Close()
+			return nil, fmt.Errorf("%w: cumulative compressed size overflow", ErrZipBomb)
+		}
+		declaredCompressedTotal += f.CompressedSize64
+		if declaredCompressedTotal > archiveSize {
+			_ = rc.Close()
+			return nil, fmt.Errorf("%w: cumulative compressed size %d exceeds archive size %d", ErrZipBomb, declaredCompressedTotal, archiveSize)
+		}
+		if f.CompressedSize64 > 0 {
+			dataOff, offErr := f.DataOffset()
+			if offErr != nil {
+				_ = rc.Close()
+				return nil, fmt.Errorf("inspect zip entry %q offset: %w", f.Name, offErr)
+			}
+			if dataOff < 0 || uint64(dataOff) > archiveSize || f.CompressedSize64 > archiveSize-uint64(dataOff) {
+				_ = rc.Close()
+				return nil, fmt.Errorf("%w: entry %q payload range exceeds archive size", ErrZipBomb, f.Name)
+			}
+			ranges = append(ranges, byteRange{
+				start: uint64(dataOff),
+				end:   uint64(dataOff) + f.CompressedSize64,
+				name:  f.Name,
+			})
 		}
 		if f.UncompressedSize64 > uint64(limits.MaxEntryBytes) {
 			_ = rc.Close()
@@ -289,7 +362,21 @@ func openSafeZip(absPath string, limits zipLimits) (*safeZipArchive, error) {
 			return nil, err
 		}
 		files[f.Name] = f
-		lower[strings.ToLower(f.Name)] = f
+		lower[lowerKey] = f
+	}
+
+	// Reject overlapping ZIP entry payload ranges (blocks overlapping-entry zip bombs even inside padded archives).
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].start == ranges[j].start {
+			return ranges[i].end < ranges[j].end
+		}
+		return ranges[i].start < ranges[j].start
+	})
+	for i := 1; i < len(ranges); i++ {
+		if ranges[i].start < ranges[i-1].end {
+			_ = rc.Close()
+			return nil, fmt.Errorf("%w: overlapping zip entry payloads (%q and %q)", ErrZipBomb, ranges[i-1].name, ranges[i].name)
+		}
 	}
 
 	return &safeZipArchive{
@@ -299,6 +386,52 @@ func openSafeZip(absPath string, limits zipLimits) (*safeZipArchive, error) {
 		limits:    limits,
 		sizeBytes: info.Size(),
 	}, nil
+}
+
+// exactByteCountingReader wraps an io.Reader with a small read buffer and implements
+// io.ByteReader so compress/flate consumes bytes directly from it, letting us measure
+// the exact number of compressed stream bytes consumed down to the single byte
+// (defeating padded/spoofed CompressedSize64 headers).
+type exactByteCountingReader struct {
+	r        io.Reader
+	buf      [4096]byte
+	pos      int
+	end      int
+	consumed uint64
+}
+
+func (c *exactByteCountingReader) refill() error {
+	n, err := c.r.Read(c.buf[:])
+	c.pos = 0
+	c.end = n
+	if n > 0 {
+		return nil
+	}
+	return err
+}
+
+func (c *exactByteCountingReader) Read(p []byte) (int, error) {
+	if c.pos >= c.end {
+		if err := c.refill(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, c.buf[c.pos:c.end])
+	c.pos += n
+	c.consumed += uint64(n)
+	return n, nil
+}
+
+func (c *exactByteCountingReader) ReadByte() (byte, error) {
+	if c.pos >= c.end {
+		if err := c.refill(); err != nil {
+			return 0, err
+		}
+	}
+	b := c.buf[c.pos]
+	c.pos++
+	c.consumed++
+	return b, nil
 }
 
 func checkCompressionRatio(name string, uncompressed, compressed uint64, limits zipLimits) error {
@@ -335,8 +468,9 @@ func (z *safeZipArchive) hasEntry(name string) bool {
 	return z.lookup(name) != nil
 }
 
-// readEntry decompresses a single ZIP entry with streaming byte caps and post-decompression
-// ratio enforcement so forged ZIP headers cannot bypass zip-bomb limits.
+// readEntry decompresses a single ZIP entry with streaming byte caps, exact compressed
+// stream byte accounting, and both per-entry and archive-wide compression-ratio enforcement
+// so forged CompressedSize64/UncompressedSize64 headers or padded payloads cannot bypass limits.
 func (z *safeZipArchive) readEntry(name string) ([]byte, error) {
 	f := z.lookup(name)
 	if f == nil {
@@ -354,23 +488,66 @@ func (z *safeZipArchive) readEntry(name string) ([]byte, error) {
 		capBytes = remaining
 	}
 
-	rc, err := f.Open()
-	if err != nil {
-		return nil, fmt.Errorf("open zip entry %q: %w", f.Name, err)
-	}
-	defer rc.Close()
+	var (
+		data             []byte
+		compressedDenom  uint64 = f.CompressedSize64
+		usedExactDeflate bool
+	)
 
-	data, err := io.ReadAll(io.LimitReader(rc, capBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read zip entry %q: %w", f.Name, err)
+	if f.Method == zip.Deflate {
+		raw, err := f.OpenRaw()
+		if err != nil {
+			return nil, fmt.Errorf("open raw zip entry %q: %w", f.Name, err)
+		}
+		cr := &exactByteCountingReader{r: raw}
+		fr := flate.NewReader(cr)
+		data, err = io.ReadAll(io.LimitReader(fr, capBytes+1))
+		closeErr := fr.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read zip entry %q: %w", f.Name, err)
+		}
+		if int64(len(data)) > capBytes {
+			return nil, fmt.Errorf("%w: entry %q decompressed size exceeds limit (%d bytes)", ErrZipBomb, f.Name, capBytes)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close deflate stream for %q: %w", f.Name, closeErr)
+		}
+		if crc32.ChecksumIEEE(data) != f.CRC32 {
+			return nil, fmt.Errorf("zip entry %q: %w", f.Name, zip.ErrChecksum)
+		}
+		usedExactDeflate = true
+		compressedDenom = cr.consumed
+	} else {
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("open zip entry %q: %w", f.Name, err)
+		}
+		defer rc.Close()
+
+		data, err = io.ReadAll(io.LimitReader(rc, capBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read zip entry %q: %w", f.Name, err)
+		}
+		if int64(len(data)) > capBytes {
+			return nil, fmt.Errorf("%w: entry %q decompressed size exceeds limit (%d bytes)", ErrZipBomb, f.Name, capBytes)
+		}
 	}
-	if int64(len(data)) > capBytes {
-		return nil, fmt.Errorf("%w: entry %q decompressed size exceeds limit (%d bytes)", ErrZipBomb, f.Name, capBytes)
+
+	archiveSize := uint64(z.sizeBytes)
+	if !usedExactDeflate && f.CompressedSize64 < compressedDenom {
+		compressedDenom = f.CompressedSize64
 	}
-	if err := checkCompressionRatio(f.Name, uint64(len(data)), f.CompressedSize64, z.limits); err != nil {
+	if compressedDenom > archiveSize {
+		compressedDenom = archiveSize
+	}
+	if err := checkCompressionRatio(f.Name, uint64(len(data)), compressedDenom, z.limits); err != nil {
 		return nil, err
 	}
-	z.bytesRead += int64(len(data))
+	nextTotal := z.bytesRead + int64(len(data))
+	if err := checkCompressionRatio("<archive>", uint64(nextTotal), archiveSize, z.limits); err != nil {
+		return nil, err
+	}
+	z.bytesRead = nextTotal
 	return data, nil
 }
 

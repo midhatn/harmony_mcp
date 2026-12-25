@@ -539,11 +539,33 @@ func readPptx(z *safeZipArchive, slideIndex, startIdx, endIdx int, includeNotes 
 		Slides:      make([]PptxSlide, 0, sEnd-sStart+1),
 	}
 	var plain strings.Builder
-	usedBytes := 0
+	rem := maxBytes
 	truncated := sEnd < len(refs)
 
+	takeBounded := func(s string) (string, bool) {
+		if maxBytes <= 0 {
+			return s, false
+		}
+		if rem <= 0 {
+			truncated = true
+			return "", true
+		}
+		if len(s) > rem {
+			out := policy.TruncateUTF8Bytes(s, rem, "...(truncated)")
+			rem = 0
+			truncated = true
+			return out, true
+		}
+		rem -= len(s) + 1
+		return s, false
+	}
+
 	for _, sr := range refs[sStart-1 : sEnd] {
-		slide := PptxSlide{Index: sr.Index}
+		if maxBytes > 0 && rem <= 0 {
+			truncated = true
+			break
+		}
+		rawSlide := PptxSlide{Index: sr.Index}
 		if sr.SlidePart != "" && z.hasEntry(sr.SlidePart) {
 			slideXML, err := z.readXMLPart(sr.SlidePart)
 			if err != nil {
@@ -553,9 +575,9 @@ func readPptx(z *safeZipArchive, slideIndex, startIdx, endIdx int, includeNotes 
 			if err != nil {
 				return nil, "", false, err
 			}
-			slide.Title = title
-			slide.Texts = texts
-			slide.Tables = tables
+			rawSlide.Title = title
+			rawSlide.Texts = texts
+			rawSlide.Tables = tables
 		}
 		if includeNotes && sr.NotesPart != "" && z.hasEntry(sr.NotesPart) {
 			notesXML, err := z.readXMLPart(sr.NotesPart)
@@ -566,9 +588,61 @@ func readPptx(z *safeZipArchive, slideIndex, startIdx, endIdx int, includeNotes 
 			if err != nil {
 				return nil, "", false, err
 			}
-			slide.Notes = notes
+			rawSlide.Notes = notes
 		}
 
+		slide := PptxSlide{Index: rawSlide.Index}
+		hitCap := false
+		if rawSlide.Title != "" {
+			slide.Title, hitCap = takeBounded(rawSlide.Title)
+		}
+		if !hitCap {
+			for _, line := range rawSlide.Texts {
+				bLine, capped := takeBounded(line)
+				if bLine != "" || !capped {
+					slide.Texts = append(slide.Texts, bLine)
+				}
+				if capped {
+					hitCap = true
+					break
+				}
+			}
+		}
+		if !hitCap {
+			for _, tbl := range rawSlide.Tables {
+				var bTbl [][]string
+				for _, row := range tbl {
+					var bRow []string
+					for _, cell := range row {
+						bCell, capped := takeBounded(cell)
+						if bCell != "" || !capped {
+							bRow = append(bRow, bCell)
+						}
+						if capped {
+							hitCap = true
+							break
+						}
+					}
+					if len(bRow) > 0 {
+						bTbl = append(bTbl, bRow)
+					}
+					if hitCap {
+						break
+					}
+				}
+				if len(bTbl) > 0 {
+					slide.Tables = append(slide.Tables, bTbl)
+				}
+				if hitCap {
+					break
+				}
+			}
+		}
+		if !hitCap && rawSlide.Notes != "" {
+			slide.Notes, hitCap = takeBounded(rawSlide.Notes)
+		}
+
+		data.Slides = append(data.Slides, slide)
 		var slideBlock strings.Builder
 		fmt.Fprintf(&slideBlock, "Slide %d", slide.Index)
 		if slide.Title != "" {
@@ -583,18 +657,13 @@ func readPptx(z *safeZipArchive, slideIndex, startIdx, endIdx int, includeNotes 
 			slideBlock.WriteString("\n[Notes] ")
 			slideBlock.WriteString(slide.Notes)
 		}
-
-		blockStr := slideBlock.String()
-		if maxBytes > 0 && usedBytes+len(blockStr) > maxBytes && len(data.Slides) > 0 {
-			truncated = true
-			break
-		}
-		data.Slides = append(data.Slides, slide)
-		usedBytes += len(blockStr) + 2
 		if plain.Len() > 0 {
 			plain.WriteString("\n\n")
 		}
-		plain.WriteString(blockStr)
+		plain.WriteString(slideBlock.String())
+		if hitCap {
+			break
+		}
 	}
 
 	plainText := plain.String()

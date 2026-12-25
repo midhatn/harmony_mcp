@@ -338,16 +338,29 @@ func readDocx(z *safeZipArchive, startIdx, endIdx, maxBytes int) (*DocxReadData,
 	}
 	var plain strings.Builder
 	truncated := false
-	usedBytes := 0
+	rem := maxBytes
 
 	if len(allParas) > 0 {
 		for _, p := range allParas[startIdx-1 : endIdx] {
-			if maxBytes > 0 && usedBytes+len(p.Text) > maxBytes {
-				truncated = true
-				break
+			if maxBytes > 0 {
+				if rem <= 0 {
+					truncated = true
+					break
+				}
+				if len(p.Text) > rem {
+					p.Text = policy.TruncateUTF8Bytes(p.Text, rem, "...(truncated)")
+					data.Paragraphs = append(data.Paragraphs, p)
+					if plain.Len() > 0 {
+						plain.WriteByte('\n')
+					}
+					plain.WriteString(p.Text)
+					rem = 0
+					truncated = true
+					break
+				}
+				rem -= len(p.Text) + 1
 			}
 			data.Paragraphs = append(data.Paragraphs, p)
-			usedBytes += len(p.Text) + 1
 			if plain.Len() > 0 {
 				plain.WriteByte('\n')
 			}
@@ -359,23 +372,54 @@ func readDocx(z *safeZipArchive, startIdx, endIdx, maxBytes int) (*DocxReadData,
 	}
 
 	for _, tbl := range allTables {
-		tblCost := 0
-		for _, r := range tbl.Rows {
-			for _, c := range r {
-				tblCost += len(c) + 2
-			}
-		}
-		if maxBytes > 0 && usedBytes+tblCost > maxBytes && len(data.Paragraphs)+len(data.Tables) > 0 {
+		if maxBytes > 0 && rem <= 0 {
 			truncated = true
 			break
 		}
-		data.Tables = append(data.Tables, tbl)
-		usedBytes += tblCost
+		boundedTbl := DocxTable{Index: tbl.Index}
+		stopTables := false
 		for _, r := range tbl.Rows {
-			if plain.Len() > 0 {
-				plain.WriteByte('\n')
+			if maxBytes > 0 && rem <= 0 {
+				truncated = true
+				stopTables = true
+				break
 			}
-			plain.WriteString(strings.Join(r, "\t"))
+			boundedRow := make([]string, 0, len(r))
+			for _, cell := range r {
+				if maxBytes > 0 {
+					if rem <= 0 {
+						truncated = true
+						stopTables = true
+						break
+					}
+					if len(cell) > rem {
+						cell = policy.TruncateUTF8Bytes(cell, rem, "...(truncated)")
+						boundedRow = append(boundedRow, cell)
+						rem = 0
+						truncated = true
+						stopTables = true
+						break
+					}
+					rem -= len(cell) + 1
+				}
+				boundedRow = append(boundedRow, cell)
+			}
+			if len(boundedRow) > 0 {
+				boundedTbl.Rows = append(boundedTbl.Rows, boundedRow)
+				if plain.Len() > 0 {
+					plain.WriteByte('\n')
+				}
+				plain.WriteString(strings.Join(boundedRow, "\t"))
+			}
+			if stopTables {
+				break
+			}
+		}
+		if len(boundedTbl.Rows) > 0 {
+			data.Tables = append(data.Tables, boundedTbl)
+		}
+		if stopTables {
+			break
 		}
 	}
 
