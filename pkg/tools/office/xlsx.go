@@ -696,15 +696,24 @@ func readXlsx(z *safeZipArchive, sheetQuery, rangeQuery string, startIdx, endIdx
 				if cell.Formula != "" {
 					fVal := cell.Formula
 					if maxBytes > 0 {
+						if rem <= 0 {
+							truncated = true
+							stopRows = true
+							break
+						}
 						if len(fVal) > rem {
 							fVal = policy.TruncateUTF8Bytes(fVal, rem, "...(truncated)")
 							rem = 0
 							truncated = true
+							stopRows = true
 						} else {
 							rem -= len(fVal) + 1
 						}
 					}
 					formulas[cell.Ref] = fVal
+					if stopRows {
+						break
+					}
 				}
 			}
 			if len(rowVals) > 0 {

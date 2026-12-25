@@ -1403,6 +1403,34 @@ func TestSecuritySpoofedCompressedSizeDuplicateEntriesADSAndOutputBounds(t *test
 		t.Fatalf("xlsx large first row bypassed MaxOutputBytes: truncated=%v jsonLen=%d", rdBigXlsx.Truncated, len(rawBigXlsx))
 	}
 
+	// 6c-ii. Exact-fit cached value (len(val) == maxBytes) + huge formula must NOT bypass MaxOutputBytes when rem <= 0.
+	exactFitFormulaXlsx := filepath.Join(root, "exact_fit_formula.xlsx")
+	exactVal := strings.Repeat("V", 256) // == tinyCfg.MaxOutputBytes
+	hugeFormula := "CONCAT(" + strings.Repeat(`"X",`, 600) + `"Y")`
+	wsExactFormula := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="str"><f>` + xmlEscapeText(hugeFormula) + `</f><v>` + exactVal + `</v></c></row>` +
+		`</sheetData></worksheet>`
+	rawExactFormula, err := buildZipArchive([]zipPart{
+		{Name: "[Content_Types].xml", Data: []byte(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`)},
+		{Name: "_rels/.rels", Data: []byte(xlsxRootRelsXML)},
+		{Name: "xl/workbook.xml", Data: []byte(`<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`)},
+		{Name: "xl/_rels/workbook.xml.rels", Data: []byte(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`)},
+		{Name: "xl/worksheets/sheet1.xml", Data: []byte(wsExactFormula)},
+	})
+	if err != nil {
+		t.Fatalf("buildZipArchive(exact_fit_formula.xlsx): %v", err)
+	}
+	if err := os.WriteFile(exactFitFormulaXlsx, rawExactFormula, 0o644); err != nil {
+		t.Fatalf("write exact_fit_formula.xlsx: %v", err)
+	}
+	rdExactFormula := callOfficeTool[officeReadOutput](t, tinySess, "office_read", map[string]any{"path": exactFitFormulaXlsx})
+	rawExactJSON, _ := json.Marshal(rdExactFormula)
+	if !rdExactFormula.Truncated || len(rdExactFormula.Xlsx.Formulas["A1"]) > 0 || len(rawExactJSON) > 1024 {
+		t.Fatalf("exact-fit cell value + huge formula bypassed MaxOutputBytes: truncated=%v formulaLen=%d jsonLen=%d",
+			rdExactFormula.Truncated, len(rdExactFormula.Xlsx.Formulas["A1"]), len(rawExactJSON))
+	}
+
 	// 6d. Large first slide in .pptx must NOT bypass MaxOutputBytes in StructuredContent.
 	bigPptx := filepath.Join(root, "big_slide.pptx")
 	callOfficeTool[officeCreateOutput](t, sess, "office_create", map[string]any{
