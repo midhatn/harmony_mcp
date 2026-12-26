@@ -616,11 +616,13 @@ func TestShellExecWaitBudgetNormalExitAndPromotionSpillLog(t *testing.T) {
 
 	shName := "sh"
 	fastCmd := "echo fast-exit-ok"
-	spillCmd := "i=0; while [ $i -lt 25 ]; do echo head-padding-line-$i; i=$((i+1)); done; echo NEEDLE_MIDDLE_PRESERVED; i=0; while [ $i -lt 25 ]; do echo tail-padding-line-$i; i=$((i+1)); done; sleep 0.45; echo after-handoff-tail"
+	headPad := strings.Repeat("H", 180)
+	tailPad := strings.Repeat("T", 180)
+	spillCmd := "echo " + headPad + "; echo NEEDLE_MIDDLE_PRESERVED; echo " + tailPad + "; sleep 0.45; echo after-handoff-tail"
 	if runtime.GOOS == "windows" {
 		shName = "cmd"
 		fastCmd = "echo fast-exit-ok"
-		spillCmd = "for /L %i in (1,1,20) do @echo head-padding-line-%i& echo NEEDLE_MIDDLE_PRESERVED& for /L %i in (1,1,20) do @echo tail-padding-line-%i& ping -n 2 127.0.0.1 >nul & echo after-handoff-tail"
+		spillCmd = "echo " + headPad + " & echo NEEDLE_MIDDLE_PRESERVED & echo " + tailPad + " & ping -n 2 127.0.0.1 >nul & echo after-handoff-tail"
 	}
 
 	// 1. Repeated normal fast exits under wait_ms > 0 complete cleanly with exit_code=0.
