@@ -88,11 +88,12 @@ func TestRenderSystemdUnitAndInjectionEscaping(t *testing.T) {
 		}
 	}
 
-	// Directive injection via newlines or NUL bytes must be rejected across every field.
+	// Directive injection via newlines, trailing-backslash line continuation, or NUL bytes must be rejected across every field.
 	badSpecs := []Spec{
 		{BinaryPath: "/usr/bin/harmony-mcp\nExecStartPre=/bin/evil"},
 		{BinaryPath: "/usr/bin/harmony-mcp", StartArgs: []string{"start", "--handle", "pc\r\nUser=root"}},
 		{BinaryPath: "/usr/bin/harmony-mcp", WorkingDir: "/tmp/dir\nExecStop=/bin/evil"},
+		{BinaryPath: "/usr/bin/harmony-mcp", WorkingDir: `/tmp/dir\`},
 		{BinaryPath: "/usr/bin/harmony-mcp", PathEnv: "/usr/bin\nEnvironment=LD_PRELOAD=/tmp/pwn.so"},
 		{BinaryPath: "relative/harmony-mcp"},
 		{BinaryPath: "/usr/bin/harmony-mcp", ServiceName: "../escape"},
@@ -157,6 +158,7 @@ func TestRenderWindowsTaskXMLAndStartupScriptEscaping(t *testing.T) {
 		StartArgs:  []string{"start", "--lan", "--config", `C:\Users\demo\My Config & %TEMP%\config.yaml`},
 		WorkingDir: `C:\Users\demo\Work & Dir`,
 		PathEnv:    `C:\Tools\Go\bin;C:\Tools\Node;%USERPROFILE%\bin`,
+		UserID:     `CORP\demo&<user>`,
 		TaskName:   DefaultTaskName,
 	}
 
@@ -169,6 +171,7 @@ func TestRenderWindowsTaskXMLAndStartupScriptEscaping(t *testing.T) {
 		"<LogonType>InteractiveToken</LogonType>",
 		"<RunLevel>LeastPrivilege</RunLevel>",
 		"<LogonTrigger>",
+		`<UserId>CORP\demo&amp;&lt;user&gt;</UserId>`,
 		"<RestartOnFailure>",
 		"<Command>C:\\Program Files\\Harmony &amp; MCP\\harmony-mcp.exe</Command>",
 		`--config &#34;C:\Users\demo\My Config &amp; %TEMP%\config.yaml&#34;`,
@@ -178,6 +181,17 @@ func TestRenderWindowsTaskXMLAndStartupScriptEscaping(t *testing.T) {
 		}
 	}
 	var parsedTask struct {
+		Triggers struct {
+			LogonTrigger struct {
+				UserID string `xml:"UserId"`
+			} `xml:"LogonTrigger"`
+		} `xml:"Triggers"`
+		Principals struct {
+			Principal struct {
+				UserID   string `xml:"UserId"`
+				RunLevel string `xml:"RunLevel"`
+			} `xml:"Principal"`
+		} `xml:"Principals"`
 		Actions struct {
 			Exec struct {
 				Command          string `xml:"Command"`
@@ -188,6 +202,12 @@ func TestRenderWindowsTaskXMLAndStartupScriptEscaping(t *testing.T) {
 	}
 	if err := xml.Unmarshal([]byte(taskXML), &parsedTask); err != nil {
 		t.Fatalf("xml.Unmarshal Windows task XML: %v", err)
+	}
+	if parsedTask.Triggers.LogonTrigger.UserID != spec.UserID {
+		t.Fatalf("decoded LogonTrigger <UserId> = %q, want %q", parsedTask.Triggers.LogonTrigger.UserID, spec.UserID)
+	}
+	if parsedTask.Principals.Principal.UserID != spec.UserID {
+		t.Fatalf("decoded Principal <UserId> = %q, want %q", parsedTask.Principals.Principal.UserID, spec.UserID)
 	}
 	if parsedTask.Actions.Exec.Command != spec.BinaryPath {
 		t.Fatalf("decoded <Command> = %q, want %q", parsedTask.Actions.Exec.Command, spec.BinaryPath)
@@ -209,11 +229,26 @@ func TestRenderWindowsTaskXMLAndStartupScriptEscaping(t *testing.T) {
 		t.Fatalf("unexpected CommandLineToArgvW escaping: got %s", qArg)
 	}
 
-	// Verify Windows Startup .cmd escaping neutralizes %, !, &, |, >, <, ^.
+	// Verify QuoteWindowsCmdArg doubles trailing backslashes so Win32 CommandLineToArgvW preserves boundaries.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{`C:\Users\demo\cfg\`, `"C:\Users\demo\cfg\\"`},
+		{`C:\Users\demo\cfg\\`, `"C:\Users\demo\cfg\\\\"`},
+		{`%TEMP%\dir\`, `"%%TEMP%%\dir\\"`},
+	} {
+		got, err := QuoteWindowsCmdArg(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("QuoteWindowsCmdArg(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	// Verify Windows Startup .cmd escaping neutralizes %, !, &, |, >, <, ^ and trailing backslashes while preserving root /D "C:\".
 	cmdSpec := Spec{
 		BinaryPath: `C:\Apps\Harmony & Co\harmony-mcp.exe`,
-		StartArgs:  []string{"start", "--config", `C:\Data\%COMSPEC%&whoami|calc!PATH!\cfg.yaml`},
-		WorkingDir: `C:\Data\Work & %TEMP%`,
+		StartArgs:  []string{"start", "--config", `C:\Data\%COMSPEC%&whoami|calc!PATH!\`, "--lan"},
+		WorkingDir: `C:\`,
 		PathEnv:    `C:\Go\bin;C:\Node\%PATH%`,
 	}
 	script, err := RenderWindowsStartupScript(cmdSpec)
@@ -224,7 +259,7 @@ func TestRenderWindowsTaskXMLAndStartupScriptEscaping(t *testing.T) {
 		"@echo off\r\n",
 		"setlocal DisableDelayedExpansion\r\n",
 		`set "PATH=C:\Go\bin;C:\Node\%%PATH%%"`,
-		`start "" /B /D "C:\Data\Work & %%TEMP%%" "C:\Apps\Harmony & Co\harmony-mcp.exe" "start" "--config" "C:\Data\%%COMSPEC%%&whoami|calc!PATH!\cfg.yaml"`,
+		`start "" /B /D "C:\" "C:\Apps\Harmony & Co\harmony-mcp.exe" "start" "--config" "C:\Data\%%COMSPEC%%&whoami|calc!PATH!\\" "--lan"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("Windows startup script missing %q:\n%s", want, script)
@@ -291,6 +326,7 @@ func TestManagerLifecycleLinuxSystemdIdempotent(t *testing.T) {
 	home := t.TempDir()
 	active := false
 	enabled := false
+	restartCount := 0
 	runner := &fakeRunner{
 		handler: func(name string, args []string) (string, string, error) {
 			if name != "systemctl" || len(args) < 2 || args[0] != "--user" {
@@ -300,7 +336,11 @@ func TestManagerLifecycleLinuxSystemdIdempotent(t *testing.T) {
 			case "daemon-reload":
 				return "", "", nil
 			case "enable":
-				active, enabled = true, true
+				enabled = true
+				return "", "", nil
+			case "restart":
+				active = true
+				restartCount++
 				return "", "", nil
 			case "disable":
 				active, enabled = false, false
@@ -353,9 +393,14 @@ func TestManagerLifecycleLinuxSystemdIdempotent(t *testing.T) {
 		t.Fatalf("expected 0600 permissions on systemd unit, got %o", info.Mode().Perm())
 	}
 
-	// Second install is cleanly idempotent.
-	if _, err := mgr.Install(context.Background(), spec, BackendAuto, false); err != nil {
+	// Re-installing with updated flags must restart the active unit so updated flags take effect immediately.
+	updatedSpec := spec
+	updatedSpec.StartArgs = []string{"start", "--headless", "--tls"}
+	if _, err := mgr.Install(context.Background(), updatedSpec, BackendAuto, false); err != nil {
 		t.Fatalf("second idempotent install failed: %v", err)
+	}
+	if restartCount != 2 {
+		t.Fatalf("expected systemctl --user restart on both install and re-install, got restartCount=%d", restartCount)
 	}
 
 	st, err := mgr.Status(context.Background(), spec, BackendAuto)
@@ -383,6 +428,8 @@ func TestManagerLifecycleLinuxSystemdIdempotent(t *testing.T) {
 func TestManagerLifecycleDarwinLaunchd(t *testing.T) {
 	home := t.TempDir()
 	loaded := false
+	failBootoutOnUninstall := false
+	sawLegacyUnload := false
 	runner := &fakeRunner{
 		handler: func(name string, args []string) (string, string, error) {
 			if name != "launchctl" || len(args) < 2 {
@@ -390,6 +437,13 @@ func TestManagerLifecycleDarwinLaunchd(t *testing.T) {
 			}
 			switch args[0] {
 			case "bootout":
+				if failBootoutOnUninstall {
+					return "", "bootout unsupported", errors.New("exit 1")
+				}
+				loaded = false
+				return "", "", nil
+			case "unload":
+				sawLegacyUnload = true
 				loaded = false
 				return "", "", nil
 			case "bootstrap":
@@ -431,8 +485,13 @@ func TestManagerLifecycleDarwinLaunchd(t *testing.T) {
 		t.Fatalf("unexpected launchd status: err=%v st=%+v", err, st)
 	}
 
+	// Uninstall must fall back to legacy `launchctl unload -w` if `bootout` fails.
+	failBootoutOnUninstall = true
 	if _, err := mgr.Uninstall(context.Background(), spec, BackendAuto); err != nil {
 		t.Fatalf("uninstall launchd: %v", err)
+	}
+	if !sawLegacyUnload {
+		t.Fatalf("expected uninstallLaunchd to fall back to launchctl unload -w when bootout fails")
 	}
 	if fileExists(wantPath) {
 		t.Fatalf("expected plist removed after uninstall")
@@ -444,7 +503,7 @@ func TestManagerLifecycleWindowsSchtasksAndUnprivilegedFallback(t *testing.T) {
 	appData := filepath.Join(home, "AppData", "Roaming")
 	localAppData := filepath.Join(home, "AppData", "Local")
 
-	// 1. Happy path: user-level schtasks succeeds.
+	// 1. Happy path: user-level schtasks succeeds, populates <UserId> from Env.Username, and cleans any stale Startup fallback.
 	taskRegistered := false
 	okRunner := &fakeRunner{
 		handler: func(name string, args []string) (string, string, error) {
@@ -468,16 +527,35 @@ func TestManagerLifecycleWindowsSchtasksAndUnprivilegedFallback(t *testing.T) {
 		},
 	}
 
-	env := Env{GOOS: "windows", HomeDir: home, AppData: appData, LocalAppData: localAppData, Runner: okRunner}
+	env := Env{GOOS: "windows", HomeDir: home, AppData: appData, LocalAppData: localAppData, Username: `HOST\demo-user`, Runner: okRunner}
 	mgr := NewManager(env)
 	spec := Spec{
 		BinaryPath: `C:\Tools\harmony-mcp.exe`,
 		StartArgs:  []string{"start", "--lan", "--tray"},
 	}
 
+	// Seed a stale Startup fallback script first; succeeding schtasks auto install must remove it.
+	staleStartup, err := WindowsStartupScriptPath(env, DefaultServiceName)
+	if err != nil {
+		t.Fatalf("WindowsStartupScriptPath: %v", err)
+	}
+	if err := writeFilePrivate(staleStartup, []byte("@echo off\r\n")); err != nil {
+		t.Fatalf("seed stale startup script: %v", err)
+	}
+
 	res, err := mgr.Install(context.Background(), spec, BackendAuto, false)
 	if err != nil || res.Backend != BackendWindowsTask || !res.Activated {
 		t.Fatalf("windows schtasks install failed: err=%v res=%+v", err, res)
+	}
+	if fileExists(staleStartup) {
+		t.Fatalf("expected stale fallback Startup script %s removed once schtasks install succeeded", staleStartup)
+	}
+	xmlBytes, err := os.ReadFile(res.UnitPath)
+	if err != nil {
+		t.Fatalf("read written task XML: %v", err)
+	}
+	if strings.Count(string(xmlBytes), `<UserId>HOST\demo-user</UserId>`) != 2 {
+		t.Fatalf("expected <UserId> in both LogonTrigger and Principal:\n%s", string(xmlBytes))
 	}
 	st, err := mgr.Status(context.Background(), spec, BackendAuto)
 	if err != nil || !st.Installed || !st.Enabled || st.Running {

@@ -192,11 +192,16 @@ func (m *Manager) installSystemd(ctx context.Context, s Spec, dryRun bool) (*Ins
 	unitName := s.ServiceName + ".service"
 	r := m.env.runner()
 	if _, stderr, err := r.Run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl --user daemon-reload failed (%s); run 'systemctl --user daemon-reload && systemctl --user enable --now %s' in a login session", firstNonEmpty(strings.TrimSpace(stderr), err.Error()), unitName))
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl --user daemon-reload failed (%s); run 'systemctl --user daemon-reload && systemctl --user enable %s && systemctl --user restart %s' in a login session", firstNonEmpty(strings.TrimSpace(stderr), err.Error()), unitName, unitName))
 		return res, nil
 	}
-	if _, stderr, err := r.Run(ctx, "systemctl", "--user", "enable", "--now", unitName); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl --user enable --now %s failed (%s); unit file is installed at %s", unitName, firstNonEmpty(strings.TrimSpace(stderr), err.Error()), unitPath))
+	if _, stderr, err := r.Run(ctx, "systemctl", "--user", "enable", unitName); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl --user enable %s failed (%s); unit file is installed at %s", unitName, firstNonEmpty(strings.TrimSpace(stderr), err.Error()), unitPath))
+		return res, nil
+	}
+	// Use restart (not enable --now) so re-installing with updated flags or binary immediately reloads an already-active daemon.
+	if _, stderr, err := r.Run(ctx, "systemctl", "--user", "restart", unitName); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl --user restart %s failed (%s); unit file is installed at %s", unitName, firstNonEmpty(strings.TrimSpace(stderr), err.Error()), unitPath))
 		return res, nil
 	}
 	res.Activated = true
@@ -320,7 +325,10 @@ func (m *Manager) uninstallLaunchd(ctx context.Context, s Spec) (*Status, error)
 		return nil, err
 	}
 	r := m.env.runner()
-	_, _, _ = r.Run(ctx, "launchctl", "bootout", m.launchdDomain(), plistPath)
+	if _, _, err := r.Run(ctx, "launchctl", "bootout", m.launchdDomain(), plistPath); err != nil {
+		// Fallback to legacy launchctl unload -w when bootout fails (e.g., unit loaded via load -w).
+		_, _, _ = r.Run(ctx, "launchctl", "unload", "-w", plistPath)
+	}
 	if err := removeFileIdempotent(plistPath); err != nil {
 		return nil, fmt.Errorf("remove launchd plist %q: %w", plistPath, err)
 	}
@@ -370,6 +378,9 @@ func (m *Manager) installWindowsTask(ctx context.Context, s Spec, dryRun, allowS
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(s.UserID) == "" && strings.TrimSpace(m.env.Username) != "" {
+		s.UserID = strings.TrimSpace(m.env.Username)
+	}
 	rendered, err := RenderWindowsTaskXML(s)
 	if err != nil {
 		return nil, err
@@ -399,6 +410,10 @@ func (m *Manager) installWindowsTask(ctx context.Context, s Spec, dryRun, allowS
 			return fbRes, nil
 		}
 		return nil, fmt.Errorf("register Windows scheduled task %q: %s", s.TaskName, firstNonEmpty(strings.TrimSpace(stderr), err.Error()))
+	}
+	if allowStartupFallback {
+		// Remove any stale Startup fallback script so Windows does not launch duplicate instances on logon.
+		_, _ = m.uninstallWindowsStartup(s)
 	}
 	res.Activated = true
 	return res, nil

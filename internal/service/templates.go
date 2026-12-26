@@ -74,10 +74,15 @@ func QuoteSystemdEnv(key, val string) (string, error) {
 	return b.String(), nil
 }
 
-// escapeSystemdPath escapes % specifiers in single-path directives like WorkingDirectory=.
+// escapeSystemdPath validates a single-path directive (e.g. WorkingDirectory=),
+// escaping % specifiers and failing closed on trailing backslashes that would trigger
+// systemd.syntax(7) line continuation into the following directive.
 func escapeSystemdPath(p string) (string, error) {
 	if err := rejectControlChars("systemd path", p); err != nil {
 		return "", err
+	}
+	if strings.HasSuffix(p, `\`) {
+		return "", fmt.Errorf("systemd WorkingDirectory %q must not end with a trailing backslash", p)
 	}
 	return strings.ReplaceAll(p, "%", "%%"), nil
 }
@@ -298,6 +303,13 @@ func RenderWindowsTaskXML(spec Spec) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var escUser string
+	if strings.TrimSpace(s.UserID) != "" {
+		escUser, err = xmlEscapeString(strings.TrimSpace(s.UserID))
+		if err != nil {
+			return "", err
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
@@ -308,10 +320,16 @@ func RenderWindowsTaskXML(spec Spec) (string, error) {
 	b.WriteString("  <Triggers>\n")
 	b.WriteString("    <LogonTrigger>\n")
 	b.WriteString("      <Enabled>true</Enabled>\n")
+	if escUser != "" {
+		b.WriteString("      <UserId>" + escUser + "</UserId>\n")
+	}
 	b.WriteString("    </LogonTrigger>\n")
 	b.WriteString("  </Triggers>\n")
 	b.WriteString("  <Principals>\n")
 	b.WriteString(`    <Principal id="Author">` + "\n")
+	if escUser != "" {
+		b.WriteString("      <UserId>" + escUser + "</UserId>\n")
+	}
 	b.WriteString("      <LogonType>InteractiveToken</LogonType>\n")
 	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\n")
 	b.WriteString("    </Principal>\n")
@@ -351,8 +369,9 @@ func RenderWindowsTaskXML(spec Spec) (string, error) {
 
 // QuoteWindowsCmdArg safely quotes a token for a Windows .cmd startup script running with
 // `setlocal DisableDelayedExpansion`. It fails closed on double quotes and control characters,
-// escapes '%' as '%%' to defeat environment-variable expansion, and wraps the token in double quotes
-// so cmd.exe shell operators (&, |, <, >, ^, (, )) remain strictly literal.
+// escapes '%' as '%%', doubles any trailing backslashes so Win32 CommandLineToArgvW does not
+// treat `\"` as an escaped quote, and wraps the token in double quotes so cmd.exe shell operators
+// (&, |, <, >, ^, (, )) remain strictly literal.
 func QuoteWindowsCmdArg(arg string) (string, error) {
 	if err := rejectControlChars("windows cmd arg", arg); err != nil {
 		return "", err
@@ -360,7 +379,27 @@ func QuoteWindowsCmdArg(arg string) (string, error) {
 	if strings.ContainsRune(arg, '"') {
 		return "", fmt.Errorf("windows startup script argument must not contain double quotes")
 	}
-	return `"` + strings.ReplaceAll(arg, "%", "%%") + `"`, nil
+	escaped := strings.ReplaceAll(arg, "%", "%%")
+	trailingBS := 0
+	for i := len(escaped) - 1; i >= 0 && escaped[i] == '\\'; i-- {
+		trailingBS++
+	}
+	if trailingBS > 0 {
+		escaped += strings.Repeat(`\`, trailingBS)
+	}
+	return `"` + escaped + `"`, nil
+}
+
+// quoteWindowsCmdDir quotes a directory path for cmd.exe's internal `start /D "<dir>"` option
+// (parsed by cmd.exe rather than CommandLineToArgvW, so root paths like `C:\` must not double `\`).
+func quoteWindowsCmdDir(dir string) (string, error) {
+	if err := rejectControlChars("windows cmd working directory", dir); err != nil {
+		return "", err
+	}
+	if strings.ContainsRune(dir, '"') {
+		return "", fmt.Errorf("windows startup script working directory must not contain double quotes")
+	}
+	return `"` + strings.ReplaceAll(dir, "%", "%%") + `"`, nil
 }
 
 // RenderWindowsStartupScript generates a user-only Windows Startup folder (.cmd) launcher script.
@@ -394,7 +433,7 @@ func RenderWindowsStartupScript(spec Spec) (string, error) {
 	}
 	startLine := `start "" /B`
 	if s.WorkingDir != "" {
-		qWD, err := QuoteWindowsCmdArg(s.WorkingDir)
+		qWD, err := quoteWindowsCmdDir(s.WorkingDir)
 		if err != nil {
 			return "", err
 		}

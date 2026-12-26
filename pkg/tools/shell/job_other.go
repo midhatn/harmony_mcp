@@ -41,4 +41,11 @@ func (pg *processGroup) Kill() {
 	pg.killed = true
 }
 
-func (pg *processGroup) Close() {}
+func (pg *processGroup) Close() {
+	if pg == nil {
+		return
+	}
+	pg.mu.Lock()
+	pg.killed = true
+	pg.mu.Unlock()
+}

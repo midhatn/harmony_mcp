@@ -173,17 +173,12 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies, mgr *sessionMan
 		pg := attachProcessGroup(cmd)
 		defer pg.Close()
 
-		doneCh := make(chan struct{})
-		go func() {
-			select {
-			case <-execCtx.Done():
-				pg.Kill()
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
-			case <-doneCh:
+		stopKill := context.AfterFunc(execCtx, func() {
+			pg.Kill()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
 			}
-		}()
+		})
 
 		maxBytes := deps.Policy.Config().MaxOutputBytes
 		stdoutCap := newBoundedStream(maxBytes, "stdout")
@@ -254,9 +249,10 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies, mgr *sessionMan
 
 		pumpWG.Wait()
 		waitErr := cmd.Wait()
+		stopKill()
+		pg.Close()
 		close(progressDone)
 		progressWG.Wait()
-		close(doneCh)
 		out.DurationMs = time.Since(start).Milliseconds()
 
 		// Emit final completion progress update.
@@ -364,16 +360,12 @@ func runShellExecWithWaitBudget(
 		stdinClosed: true,
 	}
 
-	go func() {
-		select {
-		case <-execCtx.Done():
-			pg.Kill()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		case <-sess.doneCh:
+	stopKill := context.AfterFunc(execCtx, func() {
+		pg.Kill()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
 		}
-	}()
+	})
 
 	var pumps sync.WaitGroup
 	pumps.Add(2)
@@ -389,12 +381,13 @@ func runShellExecWithWaitBudget(
 		pumps.Wait()
 		waitErr := cmd.Wait()
 		timedOut := errors.Is(execCtx.Err(), context.DeadlineExceeded)
-		execCancel()
+		stopKill()
 		if sess.pg != nil {
 			sess.pg.Close()
 		}
 		sess.markExited(waitErr, timedOut)
 		close(sess.doneCh)
+		execCancel()
 	}()
 
 	tools.ReportProgress(ctx, 0, 0, "Started: "+summarizeCommand(in.Command))
@@ -411,46 +404,12 @@ func runShellExecWithWaitBudget(
 	for {
 		select {
 		case <-sess.doneCh:
-			out.DurationMs = time.Since(start).Milliseconds()
-			sess.mu.Lock()
-			rawOut := sess.initStdout.String()
-			rawErr := sess.initStderr.String()
-			exitCode := sess.exitCode
-			waitErr := sess.exitErr
-			sess.mu.Unlock()
-
-			stdoutStr, trunc1, log1 := truncateOutput(rawOut, maxBytes, "stdout")
-			stderrStr, trunc2, log2 := truncateOutput(rawErr, max(maxBytes/2, 1024), "stderr")
-			out.Stdout = stdoutStr
-			out.Stderr = stderrStr
-			out.Truncated = trunc1 || trunc2
-			if log1 != "" {
-				out.FullOutputLog = log1
+			res, err := finalizeCompletedWaitBudgetExec(sess, execCtx, bin, start, maxBytes)
+			if err != nil {
+				return out, err
 			}
-			if log2 != "" {
-				if out.FullOutputLog == "" {
-					out.FullOutputLog = log2
-				}
-				out.StderrOutputLog = log2
-			}
-			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-				out.TimedOut = true
-				out.ExitCode = -1
-				out.Status = "timed_out"
-			} else if waitErr != nil {
-				var exitErr *exec.ExitError
-				if errors.As(waitErr, &exitErr) {
-					out.ExitCode = exitErr.ExitCode()
-					out.Status = "completed"
-				} else {
-					return out, fmt.Errorf("shell %q failed: %w", bin, waitErr)
-				}
-			} else {
-				out.ExitCode = exitCode
-				out.Status = "completed"
-			}
-			tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Completed in %dms", out.DurationMs))
-			return out, nil
+			tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Completed in %dms", res.DurationMs))
+			return res, nil
 
 		case <-ctx.Done():
 			_ = sess.close()
@@ -475,28 +434,16 @@ func runShellExecWithWaitBudget(
 
 			sess.mu.Lock()
 			if sess.exited {
-				// Command finished just as waitTimer fired; clean up and return completed output.
-				rawOut := sess.initStdout.String()
-				rawErr := sess.initStderr.String()
-				exitCode := sess.exitCode
+				// Command finished just as waitTimer fired; clean up and share completion path.
 				sess.mu.Unlock()
 				mgr.remove(sess.id)
 
-				out.DurationMs = time.Since(start).Milliseconds()
-				if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-					out.TimedOut = true
-					out.ExitCode = -1
-					out.Status = "timed_out"
-				} else {
-					out.ExitCode = exitCode
-					out.Status = "completed"
+				res, err := finalizeCompletedWaitBudgetExec(sess, execCtx, bin, start, maxBytes)
+				if err != nil {
+					return out, err
 				}
-				out.Stdout, out.Truncated = truncateInlineOutput(rawOut, maxBytes)
-				var truncErr bool
-				out.Stderr, truncErr = truncateInlineOutput(rawErr, max(maxBytes/2, 1024))
-				out.Truncated = out.Truncated || truncErr
-				tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Completed in %dms", out.DurationMs))
-				return out, nil
+				tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Completed in %dms", res.DurationMs))
+				return res, nil
 			}
 			sess.promoted = true
 			cursor := sess.totalBytes
@@ -512,14 +459,75 @@ func runShellExecWithWaitBudget(
 			out.Status = "still_running"
 			out.SessionID = sess.id
 			out.Cursor = cursor
-			var trunc1, trunc2 bool
-			out.Stdout, trunc1 = truncateInlineOutput(rawOut, maxBytes)
-			out.Stderr, trunc2 = truncateInlineOutput(rawErr, max(maxBytes/2, 1024))
+			stdoutStr, trunc1, log1 := truncateOutput(rawOut, maxBytes, "stdout")
+			stderrStr, trunc2, log2 := truncateOutput(rawErr, max(maxBytes/2, 1024), "stderr")
+			out.Stdout = stdoutStr
+			out.Stderr = stderrStr
 			out.Truncated = trunc1 || trunc2
+			if log1 != "" {
+				out.FullOutputLog = log1
+			}
+			if log2 != "" {
+				if out.FullOutputLog == "" {
+					out.FullOutputLog = log2
+				}
+				out.StderrOutputLog = log2
+			}
 			tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Still running (session=%s, cursor=%d)", sess.id, cursor))
 			return out, nil
 		}
 	}
+}
+
+func finalizeCompletedWaitBudgetExec(
+	sess *interactiveSession,
+	execCtx context.Context,
+	bin string,
+	start time.Time,
+	maxBytes int,
+) (shellExecOutput, error) {
+	var out shellExecOutput
+	out.DurationMs = time.Since(start).Milliseconds()
+
+	sess.mu.Lock()
+	rawOut := sess.initStdout.String()
+	rawErr := sess.initStderr.String()
+	exitCode := sess.exitCode
+	waitErr := sess.exitErr
+	sess.mu.Unlock()
+
+	stdoutStr, trunc1, log1 := truncateOutput(rawOut, maxBytes, "stdout")
+	stderrStr, trunc2, log2 := truncateOutput(rawErr, max(maxBytes/2, 1024), "stderr")
+	out.Stdout = stdoutStr
+	out.Stderr = stderrStr
+	out.Truncated = trunc1 || trunc2
+	if log1 != "" {
+		out.FullOutputLog = log1
+	}
+	if log2 != "" {
+		if out.FullOutputLog == "" {
+			out.FullOutputLog = log2
+		}
+		out.StderrOutputLog = log2
+	}
+
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		out.TimedOut = true
+		out.ExitCode = -1
+		out.Status = "timed_out"
+	} else if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			out.ExitCode = exitErr.ExitCode()
+			out.Status = "completed"
+		} else {
+			return out, fmt.Errorf("shell %q failed: %w", bin, waitErr)
+		}
+	} else {
+		out.ExitCode = exitCode
+		out.Status = "completed"
+	}
+	return out, nil
 }
 
 // boundedStream captures command output in bounded RAM (at most maxBytes head + maxBytes/3 tail),

@@ -578,6 +578,149 @@ func TestShellExecWaitBudgetPromotesStillRunningAndResumesLosslessly(t *testing.
 	}
 }
 
+func TestShellExecWaitBudgetNormalExitAndPromotionSpillLog(t *testing.T) {
+	defer CleanupSpillFiles()
+
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	cfg.Policy.MaxOutputBytes = 128
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	defer pol.Close()
+
+	tracker := tools.NewExecutionTracker()
+	defer tracker.Close()
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "shell-spill-test", Version: "1.0.0"}, nil)
+	Register(srv, tools.Dependencies{
+		Policy:                    pol,
+		Transport:                 "http",
+		ProgressHeartbeatInterval: 50 * time.Millisecond,
+		Tracker:                   tracker,
+		Registry:                  tools.NewRegistry(),
+	})
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
+		t.Fatalf("srv.Connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "spill-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer sess.Close()
+
+	shName := "sh"
+	fastCmd := "echo fast-exit-ok"
+	spillCmd := "i=0; while [ $i -lt 25 ]; do echo head-padding-line-$i; i=$((i+1)); done; echo NEEDLE_MIDDLE_PRESERVED; i=0; while [ $i -lt 25 ]; do echo tail-padding-line-$i; i=$((i+1)); done; sleep 0.45; echo after-handoff-tail"
+	if runtime.GOOS == "windows" {
+		shName = "cmd"
+		fastCmd = "echo fast-exit-ok"
+		spillCmd = "for /L %i in (1,1,20) do @echo head-padding-line-%i& echo NEEDLE_MIDDLE_PRESERVED& for /L %i in (1,1,20) do @echo tail-padding-line-%i& ping -n 2 127.0.0.1 >nul & echo after-handoff-tail"
+	}
+
+	// 1. Repeated normal fast exits under wait_ms > 0 complete cleanly with exit_code=0.
+	for i := 0; i < 5; i++ {
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "shell_exec",
+			Arguments: map[string]any{
+				"shell":       shName,
+				"command":     fastCmd,
+				"wait_ms":     5000,
+				"timeout_sec": 30,
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("fast wait_ms exec #%d failed: err=%v res=%+v", i, err, res)
+		}
+		var out struct {
+			ExitCode     int    `json:"exit_code"`
+			StillRunning bool   `json:"still_running"`
+			Status       string `json:"status"`
+			Stdout       string `json:"stdout"`
+		}
+		raw, _ := json.Marshal(res.StructuredContent)
+		_ = json.Unmarshal(raw, &out)
+		if out.StillRunning || out.Status != "completed" || out.ExitCode != 0 || !strings.Contains(out.Stdout, "fast-exit-ok") {
+			t.Fatalf("unexpected fast wait_ms output #%d: %s", i, string(raw))
+		}
+	}
+
+	// 2. When initial output before wait_ms exceeds MaxOutputBytes, promotion writes a full spill log
+	//    preserving middle bytes while cursor continuation streams subsequent output cleanly.
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "shell_exec",
+		Arguments: map[string]any{
+			"shell":       shName,
+			"command":     spillCmd,
+			"wait_ms":     180,
+			"timeout_sec": 30,
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("shell_exec spill promo failed: err=%v res=%+v", err, res)
+	}
+	var promo struct {
+		StillRunning  bool   `json:"still_running"`
+		Status        string `json:"status"`
+		SessionID     string `json:"session_id"`
+		Cursor        int64  `json:"cursor"`
+		Truncated     bool   `json:"truncated"`
+		FullOutputLog string `json:"full_output_log"`
+	}
+	rawPromo, _ := json.Marshal(res.StructuredContent)
+	_ = json.Unmarshal(rawPromo, &promo)
+	if !promo.StillRunning || promo.Status != "still_running" || promo.SessionID == "" {
+		t.Fatalf("expected still_running promotion, got %s", string(rawPromo))
+	}
+	if !promo.Truncated || promo.FullOutputLog == "" {
+		t.Fatalf("expected truncated=true and non-empty full_output_log on large initial output, got %s", string(rawPromo))
+	}
+	spillBytes, err := os.ReadFile(promo.FullOutputLog)
+	if err != nil {
+		t.Fatalf("read full_output_log %q: %v", promo.FullOutputLog, err)
+	}
+	if !strings.Contains(string(spillBytes), "NEEDLE_MIDDLE_PRESERVED") {
+		t.Fatalf("spill log did not preserve truncated middle needle")
+	}
+
+	// Drain remaining output via cursor until exit.
+	var tail string
+	cur := promo.Cursor
+	var exited bool
+	deadline := time.Now().Add(6 * time.Second)
+	for !exited && time.Now().Before(deadline) {
+		pRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "shell_session_send",
+			Arguments: map[string]any{
+				"session_id": promo.SessionID,
+				"cursor":     cur,
+				"wait_ms":    300,
+			},
+		})
+		if err != nil || pRes.IsError {
+			t.Fatalf("continuation poll failed: err=%v res=%+v", err, pRes)
+		}
+		var pOut struct {
+			Output  string `json:"output"`
+			Running bool   `json:"running"`
+			Cursor  int64  `json:"cursor"`
+		}
+		rawP, _ := json.Marshal(pRes.StructuredContent)
+		_ = json.Unmarshal(rawP, &pOut)
+		tail += pOut.Output
+		cur = pOut.Cursor
+		exited = !pOut.Running
+	}
+	if !exited || !strings.Contains(tail, "after-handoff-tail") {
+		t.Fatalf("expected exited session with after-handoff-tail, exited=%v tail=%q", exited, tail)
+	}
+}
+
 func TestShellSessionCursorPaginationAndConcurrentRaceSafety(t *testing.T) {
 	sess := &interactiveSession{
 		id:          "sh_unit_cursor",

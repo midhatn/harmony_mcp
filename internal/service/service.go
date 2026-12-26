@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -56,6 +57,7 @@ type Spec struct {
 	WorkingDir  string
 	PathEnv     string
 	LogDir      string
+	UserID      string
 	ServiceName string
 	LaunchLabel string
 	TaskName    string
@@ -104,6 +106,7 @@ type Env struct {
 	XDGConfigHome string
 	AppData       string
 	LocalAppData  string
+	Username      string
 	UID           int
 	Runner        CommandRunner
 }
@@ -114,12 +117,26 @@ func DefaultEnv() (Env, error) {
 	if err != nil {
 		return Env{}, fmt.Errorf("resolve user home directory: %w", err)
 	}
+	var username string
+	if u, uErr := user.Current(); uErr == nil && strings.TrimSpace(u.Username) != "" {
+		username = strings.TrimSpace(u.Username)
+	} else if runtime.GOOS == "windows" {
+		un := strings.TrimSpace(os.Getenv("USERNAME"))
+		if un != "" {
+			if dom := strings.TrimSpace(os.Getenv("USERDOMAIN")); dom != "" {
+				username = dom + `\` + un
+			} else {
+				username = un
+			}
+		}
+	}
 	return Env{
 		GOOS:          runtime.GOOS,
 		HomeDir:       home,
 		XDGConfigHome: strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")),
 		AppData:       strings.TrimSpace(os.Getenv("APPDATA")),
 		LocalAppData:  strings.TrimSpace(os.Getenv("LOCALAPPDATA")),
+		Username:      username,
 		UID:           os.Getuid(),
 		Runner:        execRunner{},
 	}, nil
@@ -347,6 +364,11 @@ func ValidateSpec(spec Spec) error {
 		}
 		if !isAbsCrossPlatform(s.LogDir) {
 			return fmt.Errorf("log directory %q must be an absolute path", s.LogDir)
+		}
+	}
+	if s.UserID != "" {
+		if err := rejectControlChars("user ID", s.UserID); err != nil {
+			return err
 		}
 	}
 	for i, arg := range s.StartArgs {

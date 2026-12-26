@@ -848,7 +848,11 @@ func cmdService(args []string) error {
 		}
 		fmt.Printf("Installed harmony-mcp user service (%s): %s\n", res.Backend, res.UnitPath)
 		if res.Activated {
-			fmt.Println("Status: enabled and active")
+			if res.Backend == service.BackendWindowsTask || res.Backend == service.BackendWindowsStartup {
+				fmt.Println("Status: registered (starts on user logon)")
+			} else {
+				fmt.Println("Status: enabled and active")
+			}
 		}
 		for _, w := range res.Warnings {
 			fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
