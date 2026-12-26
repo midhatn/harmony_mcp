@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 package shell
 
 import (
@@ -19,38 +21,104 @@ import (
 	"github.com/midhatn/harmony_mcp/pkg/tools"
 )
 
+const (
+	maxSessionHistoryBytes = 512 * 1024 // 512 KiB retained ring buffer per session
+	defaultSessionWaitMs   = 1500
+	maxSessionWaitMs       = 30000
+)
+
 type interactiveSession struct {
-	id        string
-	shellName string
-	cmd       *exec.Cmd
-	pg        *processGroup
-	stdin     io.WriteCloser
-	doneCh    chan struct{}
+	id         string
+	shellName  string
+	cmd        *exec.Cmd
+	pg         *processGroup
+	stdin      io.WriteCloser
+	doneCh     chan struct{}
+	cancelExec context.CancelFunc
 
 	stdinMu     sync.Mutex
 	stdinClosed bool
 	pendingLine string
 
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	exited   bool
-	exitedAt time.Time
-	exitErr  error
+	mu         sync.Mutex
+	history    []byte // retained output tail starting at baseOffset
+	baseOffset int64  // monotonic byte offset of history[0]
+	totalBytes int64  // monotonic byte offset at end of history (= baseOffset + len(history))
+	readCursor int64  // implicit cursor for legacy polls that omit cursor
+	lastLine   string
+	promoted   bool
+	initStdout bytes.Buffer
+	initStderr bytes.Buffer
+	exited     bool
+	exitedAt   time.Time
+	exitErr    error
+	exitCode   int
+	hasExit    bool
+}
+
+func newSessionID() string {
+	var idBytes [6]byte
+	_, _ = rand.Read(idBytes[:])
+	return "sh_" + hex.EncodeToString(idBytes[:])
+}
+
+func (s *interactiveSession) appendOutput(chunk []byte, stream string) {
+	if len(chunk) == 0 {
+		return
+	}
+	line := latestCleanLine(chunk)
+
+	s.mu.Lock()
+	if !s.promoted {
+		switch stream {
+		case "stdout":
+			if s.initStdout.Len() < maxSessionHistoryBytes {
+				take := min(len(chunk), maxSessionHistoryBytes-s.initStdout.Len())
+				_, _ = s.initStdout.Write(chunk[:take])
+			}
+		case "stderr":
+			if s.initStderr.Len() < maxSessionHistoryBytes {
+				take := min(len(chunk), maxSessionHistoryBytes-s.initStderr.Len())
+				_, _ = s.initStderr.Write(chunk[:take])
+			}
+		}
+	}
+
+	s.history = append(s.history, chunk...)
+	s.totalBytes += int64(len(chunk))
+	if len(s.history) > maxSessionHistoryBytes {
+		drop := len(s.history) - maxSessionHistoryBytes
+		s.baseOffset += int64(drop)
+		trimmed := make([]byte, maxSessionHistoryBytes)
+		copy(trimmed, s.history[drop:])
+		s.history = trimmed
+	}
+	if line != "" {
+		s.lastLine = line
+	}
+	s.mu.Unlock()
+}
+
+func latestCleanLine(chunk []byte) string {
+	lines := strings.Split(string(chunk), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if c := cleanProgressLine(lines[i]); c != "" {
+			return c
+		}
+	}
+	return ""
 }
 
 func (s *interactiveSession) pump(r io.Reader) {
+	s.pumpStream(r, "")
+}
+
+func (s *interactiveSession) pumpStream(r io.Reader, stream string) {
 	tmp := make([]byte, 4096)
 	for {
 		n, err := r.Read(tmp)
 		if n > 0 {
-			s.mu.Lock()
-			// Cap internal buffer at 512KB so a noisy process cannot OOM the daemon.
-			if s.buf.Len() > 512*1024 {
-				s.buf.Reset()
-				s.buf.WriteString("...[older output dropped]...\n")
-			}
-			s.buf.Write(tmp[:n])
-			s.mu.Unlock()
+			s.appendOutput(tmp[:n], stream)
 		}
 		if err != nil {
 			return
@@ -58,18 +126,119 @@ func (s *interactiveSession) pump(r io.Reader) {
 	}
 }
 
-func (s *interactiveSession) drain() (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := s.buf.String()
-	s.buf.Reset()
-	return out, !s.exited
+type sessionReadResult struct {
+	output     string
+	nextCursor int64
+	running    bool
+	exitCode   *int
+	cursorGap  bool
+	truncated  bool
+	hasMore    bool
 }
 
-func (s *interactiveSession) hasOutput() bool {
+func (s *interactiveSession) readOutput(cursor *int64, maxBytes int) sessionReadResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.buf.Len() > 0
+
+	var start int64
+	explicitCursor := cursor != nil
+	if explicitCursor {
+		start = *cursor
+		if start < 0 {
+			start = 0
+		}
+	} else {
+		start = s.readCursor
+	}
+
+	cursorGap := false
+	if start < s.baseOffset {
+		cursorGap = true
+		start = s.baseOffset
+	}
+	if start > s.totalBytes {
+		start = s.totalBytes
+	}
+
+	rel := int(start - s.baseOffset)
+	rawBytes := s.history[rel:]
+
+	var res sessionReadResult
+	res.running = !s.exited
+	res.cursorGap = cursorGap
+	if s.exited && s.hasExit {
+		ec := s.exitCode
+		res.exitCode = &ec
+	}
+
+	if explicitCursor {
+		if maxBytes > 0 && len(rawBytes) > maxBytes {
+			chunkStr := trimUTF8Prefix(string(rawBytes), maxBytes)
+			if len(chunkStr) == 0 && len(rawBytes) > 0 {
+				chunkStr = string(rawBytes[:1])
+			}
+			res.output = chunkStr
+			res.nextCursor = start + int64(len(chunkStr))
+			res.hasMore = res.nextCursor < s.totalBytes
+			res.truncated = res.hasMore
+		} else {
+			res.output = string(rawBytes)
+			res.nextCursor = s.totalBytes
+		}
+		if res.nextCursor > s.readCursor {
+			s.readCursor = res.nextCursor
+		}
+		return res
+	}
+
+	// Implicit-cursor mode (legacy callers omitting cursor): advance to end and apply inline truncation.
+	s.readCursor = s.totalBytes
+	res.nextCursor = s.totalBytes
+	res.output, res.truncated = truncateInlineOutput(string(rawBytes), maxBytes)
+	return res
+}
+
+func (s *interactiveSession) hasUnread(cursor *int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	start := s.readCursor
+	if cursor != nil {
+		start = *cursor
+		if start < 0 {
+			start = 0
+		}
+	}
+	if start < s.baseOffset {
+		start = s.baseOffset
+	}
+	return s.totalBytes > start
+}
+
+func (s *interactiveSession) progressSnapshot() (lastLine string, totalBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastLine, s.totalBytes
+}
+
+func (s *interactiveSession) markExited(err error, timedOut bool) {
+	exitCode := 0
+	if timedOut {
+		exitCode = -1
+	} else if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	s.mu.Lock()
+	s.exited = true
+	s.exitedAt = time.Now()
+	s.exitErr = err
+	s.exitCode = exitCode
+	s.hasExit = true
+	s.mu.Unlock()
 }
 
 func (s *interactiveSession) isExited() bool {
@@ -79,6 +248,9 @@ func (s *interactiveSession) isExited() bool {
 }
 
 func (s *interactiveSession) close() error {
+	if s.cancelExec != nil {
+		s.cancelExec()
+	}
 	s.stdinMu.Lock()
 	if !s.stdinClosed && s.stdin != nil {
 		s.stdinClosed = true
@@ -152,6 +324,23 @@ func (m *sessionManager) activeCountLocked() int {
 	return n
 }
 
+func (m *sessionManager) registerExisting(sess *interactiveSession) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExitedLocked(time.Now())
+	if m.activeCountLocked() >= maxConcurrentSessions {
+		return errors.New("maximum 10 concurrent interactive shell sessions reached; close an existing session first")
+	}
+	m.sessions[sess.id] = sess
+	return nil
+}
+
+func (m *sessionManager) remove(id string) {
+	m.mu.Lock()
+	delete(m.sessions, id)
+	m.mu.Unlock()
+}
+
 func (m *sessionManager) Close() {
 	m.mu.Lock()
 	list := make([]*interactiveSession, 0, len(m.sessions))
@@ -165,11 +354,7 @@ func (m *sessionManager) Close() {
 	}
 }
 
-func registerInteractiveSessions(srv *mcp.Server, deps tools.Dependencies) {
-	mgr := newSessionManager()
-	if deps.Tracker != nil {
-		deps.Tracker.RegisterCleanup(mgr.Close)
-	}
+func registerInteractiveSessions(srv *mcp.Server, deps tools.Dependencies, mgr *sessionManager) {
 	registerSessionStart(srv, deps, mgr)
 	registerSessionSend(srv, deps, mgr)
 	registerSessionClose(srv, deps, mgr)
@@ -184,6 +369,7 @@ type sessionStartOutput struct {
 	SessionID string `json:"session_id"`
 	Shell     string `json:"shell"`
 	Status    string `json:"status"`
+	Cursor    int64  `json:"cursor"`
 }
 
 func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *sessionManager) {
@@ -245,10 +431,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		}
 		pg := attachProcessGroup(cmd)
 
-		var idBytes [6]byte
-		_, _ = rand.Read(idBytes[:])
-		id := "sh_" + hex.EncodeToString(idBytes[:])
-
+		id := newSessionID()
 		sess := &interactiveSession{
 			id:        id,
 			shellName: bin,
@@ -256,6 +439,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			pg:        pg,
 			stdin:     stdin,
 			doneCh:    make(chan struct{}),
+			promoted:  true,
 		}
 		var pumps sync.WaitGroup
 		pumps.Add(2)
@@ -275,11 +459,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			if sess.pg != nil {
 				sess.pg.Close()
 			}
-			sess.mu.Lock()
-			sess.exited = true
-			sess.exitedAt = time.Now()
-			sess.exitErr = err
-			sess.mu.Unlock()
+			sess.markExited(err, false)
 			close(sess.doneCh)
 		}()
 
@@ -289,36 +469,48 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		committed = true
 		mgr.mu.Unlock()
 
-		return sessionStartOutput{SessionID: id, Shell: bin, Status: "started"}, nil
+		return sessionStartOutput{SessionID: id, Shell: bin, Status: "started", Cursor: 0}, nil
 	})
 }
 
 type sessionSendInput struct {
-	SessionID     string `json:"session_id" jsonschema:"Interactive session ID from shell_session_start"`
-	Input         string `json:"input,omitempty" jsonschema:"Command or text to write to session stdin (leave empty to just read new output)"`
+	SessionID     string `json:"session_id" jsonschema:"Interactive session ID from shell_session_start or a still_running shell_exec"`
+	Input         string `json:"input,omitempty" jsonschema:"Command or text to write to session stdin (leave empty to poll new output)"`
 	AppendNewline *bool  `json:"append_newline,omitempty" jsonschema:"Append newline after input (default true)"`
 	WaitMs        int    `json:"wait_ms,omitempty" jsonschema:"Milliseconds to wait for command output (default 1500, max 30000)"`
+	Cursor        *int64 `json:"cursor,omitempty" jsonschema:"Optional monotonic byte offset returned by a previous still_running response to resume lossless output polling"`
 }
 
 type sessionSendOutput struct {
-	SessionID string `json:"session_id"`
-	Output    string `json:"output"`
-	Running   bool   `json:"running"`
-	Truncated bool   `json:"truncated,omitempty"`
+	SessionID    string `json:"session_id"`
+	Output       string `json:"output"`
+	Running      bool   `json:"running"`
+	StillRunning bool   `json:"still_running"`
+	Status       string `json:"status"`
+	Cursor       int64  `json:"cursor"`
+	CursorGap    bool   `json:"cursor_gap,omitempty"`
+	HasMore      bool   `json:"has_more,omitempty"`
+	ExitCode     *int   `json:"exit_code,omitempty"`
+	Truncated    bool   `json:"truncated,omitempty"`
+	DurationMs   int64  `json:"duration_ms"`
 }
 
 func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionManager) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "shell_session_send",
-		Title:       "Send Input to Shell Session",
-		Description: "Send a command or stdin text to an active interactive shell session and read buffered output.",
+		Title:       "Send Input or Poll Shell Session",
+		Description: "Send a command or stdin text to an active interactive shell session (or poll incremental output with cursor) and stream periodic notifications/progress heartbeats while waiting. Returns still_running=true with a continuation cursor when the process remains active after wait_ms.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Send Input to Shell Session",
+			Title:           "Send Input or Poll Shell Session",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(true),
 		},
 	}, func(ctx context.Context, in sessionSendInput) (sessionSendOutput, error) {
+		if in.Cursor != nil && *in.Cursor < 0 {
+			return sessionSendOutput{}, errors.New("cursor must be >= 0")
+		}
+
 		mgr.mu.Lock()
 		sess, ok := mgr.sessions[in.SessionID]
 		mgr.mu.Unlock()
@@ -334,7 +526,7 @@ func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionM
 			}
 
 			sess.stdinMu.Lock()
-			if sess.stdinClosed {
+			if sess.stdinClosed || sess.stdin == nil {
 				sess.stdinMu.Unlock()
 				return sessionSendOutput{}, errors.New("session stdin is closed")
 			}
@@ -387,34 +579,64 @@ func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionM
 
 		waitMs := in.WaitMs
 		if waitMs <= 0 {
-			waitMs = 1500
+			waitMs = defaultSessionWaitMs
 		}
-		if waitMs > 30000 {
-			waitMs = 30000
+		if waitMs > maxSessionWaitMs {
+			waitMs = maxSessionWaitMs
 		}
 
-		// A read-only poll returns already-buffered output immediately instead of waiting.
-		if in.Input != "" || !sess.hasOutput() {
-			// Wait the requested wait_ms, or return early if the session process exits
-			// (in which case no more output can arrive).
+		waitStart := time.Now()
+		hbInterval := tools.EffectiveProgressHeartbeatInterval(deps.ProgressHeartbeatInterval)
+
+		// A read-only poll returns already-buffered unread output immediately instead of waiting.
+		if in.Input != "" || !sess.hasUnread(in.Cursor) {
 			deadline := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
 			defer deadline.Stop()
-			select {
-			case <-deadline.C:
-			case <-sess.doneCh:
-			case <-ctx.Done():
-				return sessionSendOutput{}, ctx.Err()
+
+			heartbeat := time.NewTicker(hbInterval)
+			defer heartbeat.Stop()
+
+			hbStep := 1.0
+			waiting := true
+			for waiting {
+				select {
+				case <-deadline.C:
+					waiting = false
+				case <-sess.doneCh:
+					waiting = false
+				case <-ctx.Done():
+					return sessionSendOutput{}, ctx.Err()
+				case <-heartbeat.C:
+					line, totalBytes := sess.progressSnapshot()
+					msg := line
+					if msg == "" {
+						msg = fmt.Sprintf("Still running session %s (%s, %d bytes)...",
+							in.SessionID, time.Since(waitStart).Round(time.Millisecond), totalBytes)
+					}
+					tools.ReportProgress(ctx, hbStep, 0, msg)
+					hbStep++
+				}
 			}
 		}
 
-		raw, running := sess.drain()
 		maxBytes := deps.Policy.Config().MaxOutputBytes
-		trimmed, truncated := truncateInlineOutput(raw, maxBytes)
+		rd := sess.readOutput(in.Cursor, maxBytes)
+		status := "exited"
+		if rd.running {
+			status = "still_running"
+		}
 		return sessionSendOutput{
-			SessionID: in.SessionID,
-			Output:    trimmed,
-			Running:   running,
-			Truncated: truncated,
+			SessionID:    in.SessionID,
+			Output:       rd.output,
+			Running:      rd.running,
+			StillRunning: rd.running,
+			Status:       status,
+			Cursor:       rd.nextCursor,
+			CursorGap:    rd.cursorGap,
+			HasMore:      rd.hasMore,
+			ExitCode:     rd.exitCode,
+			Truncated:    rd.truncated,
+			DurationMs:   time.Since(waitStart).Milliseconds(),
 		}, nil
 	})
 }

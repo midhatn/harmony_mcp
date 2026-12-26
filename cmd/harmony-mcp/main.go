@@ -25,6 +25,7 @@ import (
 	"github.com/midhatn/harmony_mcp/internal/platform"
 	"github.com/midhatn/harmony_mcp/internal/policy"
 	"github.com/midhatn/harmony_mcp/internal/server"
+	"github.com/midhatn/harmony_mcp/internal/service"
 	"github.com/midhatn/harmony_mcp/internal/tray"
 	"github.com/midhatn/harmony_mcp/internal/tunnel"
 	"github.com/midhatn/harmony_mcp/pkg/tools"
@@ -44,6 +45,8 @@ func main() {
 		err = cmdInit(os.Args[2:])
 	case "doctor":
 		err = cmdDoctor(os.Args[2:])
+	case "service":
+		err = cmdService(os.Args[2:])
 	case "revoke":
 		err = cmdRevoke(os.Args[2:])
 	case "version", "--version", "-v":
@@ -72,6 +75,7 @@ Usage:
 
 Commands:
   start      Start the MCP server (LAN TLS + mDNS + QR, Tailscale Serve, Tunnel, or Stdio)
+  service    Install, uninstall, or check status of user-level autostart daemon
   init       Generate a default config.yaml file
   doctor     Run diagnostics (OS, DPI, shell, tunnels, config, OAuth store)
   revoke     Revoke all paired OAuth clients and active tokens
@@ -268,15 +272,17 @@ func cmdStart(args []string) error {
 		hubMgr.WarmEager(ctx)
 	}
 
+	hbInterval := time.Duration(cfg.Server.ProgressHeartbeatSec) * time.Second
 	mcpSrv := server.NewMCPServer(tools.Dependencies{
-		Policy:      pol,
-		Platform:    plat,
-		Transport:   mode,
-		PublicURL:   cfg.Server.PublicURL,
-		QuranDBPath: cfg.Quran.DBPath,
-		Headless:    cfg.Server.Headless,
-		Tracker:     tracker,
-		OnActivity:  onActivity,
+		Policy:                    pol,
+		Platform:                  plat,
+		Transport:                 mode,
+		PublicURL:                 cfg.Server.PublicURL,
+		QuranDBPath:               cfg.Quran.DBPath,
+		Headless:                  cfg.Server.Headless,
+		ProgressHeartbeatInterval: hbInterval,
+		Tracker:                   tracker,
+		OnActivity:                onActivity,
 	}, hubMgr)
 
 	if mode == "stdio" {
@@ -353,18 +359,19 @@ func cmdStart(args []string) error {
 	allowTailnet := cfg.Tunnel.Provider == "tailscale-serve" || cfg.Tunnel.Provider == "tailscale" || allowLAN
 
 	httpOpts := server.HTTPOptions{
-		AllowLAN:       allowLAN,
-		AllowTailnet:   allowTailnet,
-		Stateful:       cfg.Server.Stateful,
-		LANURL:         lanURL,
-		TailscaleURL:   tailscaleURL,
-		TLSFingerprint: tlsFP,
-		TLSCertSHA256:  tlsSHA256,
-		Handle:         cfg.Server.Handle,
-		Headless:       cfg.Server.Headless,
-		Hub:            hubMgr,
-		Events:         events,
-		Tracker:        tracker,
+		AllowLAN:        allowLAN,
+		AllowTailnet:    allowTailnet,
+		Stateful:        cfg.Server.Stateful,
+		StreamKeepAlive: hbInterval,
+		LANURL:          lanURL,
+		TailscaleURL:    tailscaleURL,
+		TLSFingerprint:  tlsFP,
+		TLSCertSHA256:   tlsSHA256,
+		Handle:          cfg.Server.Handle,
+		Headless:        cfg.Server.Headless,
+		Hub:             hubMgr,
+		Events:          events,
+		Tracker:         tracker,
 		OnCancelAll: func() {
 			ov.Hide()
 		},
@@ -705,7 +712,190 @@ func cmdDoctor(args []string) error {
 			fmt.Printf("[OK]   OAuth store: %d clients, %d access tokens, %d refresh tokens\n", c, a, r)
 		}
 	}
+	if svcEnv, err := service.DefaultEnv(); err == nil {
+		mgr := service.NewManager(svcEnv)
+		if st, sErr := mgr.Status(context.Background(), service.Spec{}, service.BackendAuto); sErr == nil {
+			state := "not installed"
+			if st.Installed {
+				state = fmt.Sprintf("installed (%s, %s)", st.Backend, st.Detail)
+			}
+			fmt.Printf("[INFO] Autostart service: %s\n", state)
+		}
+	}
 	return nil
+}
+
+func printServiceUsage() {
+	fmt.Print(`Manage the user-level harmony-mcp autostart daemon (no admin/root required).
+
+Usage:
+  harmony-mcp service <install|uninstall|status> [flags]
+
+Backends (auto-selected per OS):
+  Linux   : ~/.config/systemd/user/harmony-mcp.service (systemd --user)
+  macOS   : ~/Library/LaunchAgents/com.harmony.mcp.plist (launchd)
+  Windows : User-level Task Scheduler (LeastPrivilege) or %APPDATA% Startup script
+
+Examples:
+  harmony-mcp service install --lan --tray
+  harmony-mcp service install --headless --tunnel tailscale-serve
+  harmony-mcp service install --dry-run --lan
+  harmony-mcp service status
+  harmony-mcp service uninstall
+`)
+}
+
+func cmdService(args []string) error {
+	if len(args) < 1 {
+		printServiceUsage()
+		return errors.New("service subcommand required: install, uninstall, or status")
+	}
+
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	if sub == "help" || sub == "-h" || sub == "--help" {
+		printServiceUsage()
+		return nil
+	}
+
+	env, err := service.DefaultEnv()
+	if err != nil {
+		return err
+	}
+	mgr := service.NewManager(env)
+
+	switch sub {
+	case "install":
+		fs := flag.NewFlagSet("service install", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "Path to config.yaml")
+		lanMode := fs.Bool("lan", false, "Enable --lan in the autostart service")
+		tlsMode := fs.Bool("tls", false, "Enable --tls in the autostart service")
+		tunnelProv := fs.String("tunnel", "", "Tunnel provider: none, tailscale-serve, tailscale, ngrok, or cloudflared")
+		handle := fs.String("handle", "", "Harmony handle (pc, mac, or server)")
+		host := fs.String("host", "", "Local bind host")
+		port := fs.Int("port", 0, "Local listen port")
+		profile := fs.String("profile", "", "Permission profile: full, balanced, or readonly")
+		headless := fs.Bool("headless", false, "Run the service in --headless mode")
+		stateful := fs.Bool("stateful", false, "Enable --stateful Streamable HTTP sessions")
+		trayMode := fs.Bool("tray", false, "Enable desktop system tray icon (--tray)")
+		hubConfig := fs.String("hub-config", "", "Comma-separated path(s) to mcpServers JSON file(s)")
+		quranDB := fs.String("quran-db", "", "Path to offline canonical Quran corpus")
+		backend := fs.String("backend", service.BackendAuto, "Service backend override: auto, systemd, launchd, schtasks, or startup")
+		dryRun := fs.Bool("dry-run", false, "Render the service file and print target path without installing")
+		_ = fs.Parse(args[1:])
+
+		exePath, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve executable path: %w", err)
+		}
+		if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
+			exePath = resolved
+		}
+		absCfg := strings.TrimSpace(*cfgPath)
+		if absCfg != "" {
+			if p, pErr := filepath.Abs(absCfg); pErr == nil {
+				absCfg = p
+			}
+		}
+		absQuran := strings.TrimSpace(*quranDB)
+		if absQuran != "" {
+			if p, pErr := filepath.Abs(absQuran); pErr == nil {
+				absQuran = p
+			}
+		}
+		var absHubParts []string
+		for _, part := range strings.Split(*hubConfig, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				if p, pErr := filepath.Abs(trimmed); pErr == nil {
+					trimmed = p
+				}
+				absHubParts = append(absHubParts, trimmed)
+			}
+		}
+
+		startArgs, err := service.BuildStartArgs(service.StartOptions{
+			ConfigPath: absCfg,
+			LAN:        *lanMode,
+			TLS:        *tlsMode,
+			Tunnel:     *tunnelProv,
+			Handle:     *handle,
+			Host:       *host,
+			Port:       *port,
+			Profile:    *profile,
+			Headless:   *headless,
+			Stateful:   *stateful,
+			Tray:       *trayMode,
+			HubConfig:  strings.Join(absHubParts, ","),
+			QuranDB:    absQuran,
+		})
+		if err != nil {
+			return err
+		}
+
+		ctx := context.Background()
+		pathEnv := service.CaptureLoginPATH(ctx, runtime.GOOS, os.Getenv("SHELL"), os.Getenv("PATH"), nil)
+		spec := service.Spec{
+			BinaryPath: exePath,
+			StartArgs:  startArgs,
+			PathEnv:    pathEnv,
+		}
+		res, err := mgr.Install(ctx, spec, *backend, *dryRun)
+		if err != nil {
+			return err
+		}
+		if res.DryRun {
+			fmt.Printf("# Dry-run (%s) target: %s\n%s", res.Backend, res.UnitPath, res.Rendered)
+			return nil
+		}
+		fmt.Printf("Installed harmony-mcp user service (%s): %s\n", res.Backend, res.UnitPath)
+		if res.Activated {
+			if res.Backend == service.BackendWindowsTask || res.Backend == service.BackendWindowsStartup {
+				fmt.Println("Status: registered (starts on user logon)")
+			} else {
+				fmt.Println("Status: enabled and active")
+			}
+		}
+		for _, w := range res.Warnings {
+			fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+		}
+		return nil
+
+	case "uninstall":
+		fs := flag.NewFlagSet("service uninstall", flag.ExitOnError)
+		backend := fs.String("backend", service.BackendAuto, "Service backend override: auto, systemd, launchd, schtasks, or startup")
+		_ = fs.Parse(args[1:])
+
+		st, err := mgr.Uninstall(context.Background(), service.Spec{}, *backend)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Uninstalled harmony-mcp user service (%s): %s\n", st.Backend, st.UnitPath)
+		return nil
+
+	case "status":
+		fs := flag.NewFlagSet("service status", flag.ExitOnError)
+		backend := fs.String("backend", service.BackendAuto, "Service backend override: auto, systemd, launchd, schtasks, or startup")
+		_ = fs.Parse(args[1:])
+
+		st, err := mgr.Status(context.Background(), service.Spec{}, *backend)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Backend  : %s\n", st.Backend)
+		fmt.Printf("Installed: %v\n", st.Installed)
+		fmt.Printf("Enabled  : %v\n", st.Enabled)
+		fmt.Printf("Running  : %v\n", st.Running)
+		if st.UnitPath != "" {
+			fmt.Printf("Unit Path: %s\n", st.UnitPath)
+		}
+		if st.Detail != "" {
+			fmt.Printf("Detail   : %s\n", st.Detail)
+		}
+		return nil
+
+	default:
+		printServiceUsage()
+		return fmt.Errorf("unknown service subcommand %q (expected install, uninstall, or status)", args[0])
+	}
 }
 
 func cmdRevoke(_ []string) error {

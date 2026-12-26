@@ -98,3 +98,27 @@ func TestQuranDBEnvOverride(t *testing.T) {
 		t.Fatalf("expected HARMONY_QURAN_DB override, got %q", cfg.Quran.DBPath)
 	}
 }
+
+func TestProgressHeartbeatSecDefaultEnvAndValidation(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.yaml"))
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.Server.ProgressHeartbeatSec != 30 {
+		t.Fatalf("expected default progress_heartbeat_sec=30, got %d", cfg.Server.ProgressHeartbeatSec)
+	}
+
+	t.Setenv("HARMONY_MCP_PROGRESS_HEARTBEAT_SEC", "15")
+	cfg2, err := Load(filepath.Join(t.TempDir(), "nonexistent.yaml"))
+	if err != nil {
+		t.Fatalf("Load env override: %v", err)
+	}
+	if cfg2.Server.ProgressHeartbeatSec != 15 {
+		t.Fatalf("expected HARMONY_MCP_PROGRESS_HEARTBEAT_SEC=15, got %d", cfg2.Server.ProgressHeartbeatSec)
+	}
+
+	cfg2.Server.ProgressHeartbeatSec = -1
+	if err := cfg2.Validate(); err == nil {
+		t.Fatalf("expected negative progress_heartbeat_sec to fail validation")
+	}
+}

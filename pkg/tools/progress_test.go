@@ -44,4 +44,14 @@ func TestClientNameFromContextUTF8AndTrackerCleanup(t *testing.T) {
 	if !cleaned {
 		t.Fatalf("expected ExecutionTracker.Close() to invoke registered cleanup hook")
 	}
+
+	if got := EffectiveProgressHeartbeatInterval(0); got != 30*time.Second {
+		t.Fatalf("EffectiveProgressHeartbeatInterval(0) = %v, want 30s", got)
+	}
+	if got := EffectiveProgressHeartbeatInterval(-5 * time.Second); got != 30*time.Second {
+		t.Fatalf("EffectiveProgressHeartbeatInterval(-5s) = %v, want 30s", got)
+	}
+	if got := EffectiveProgressHeartbeatInterval(50 * time.Millisecond); got != 50*time.Millisecond {
+		t.Fatalf("EffectiveProgressHeartbeatInterval(50ms) = %v, want 50ms", got)
+	}
 }

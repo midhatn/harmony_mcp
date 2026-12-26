@@ -18,6 +18,8 @@ server:
   headless: false
   # Optional stateful Streamable HTTP sessions (default false for stateless compatibility)
   stateful: false
+  # Periodic notifications/progress SSE heartbeat interval for long-running shell tools (default 30s)
+  progress_heartbeat_sec: 30
   # Optional fixed external HTTPS URL (auto-detected when using --tunnel)
   public_url: ""
 
