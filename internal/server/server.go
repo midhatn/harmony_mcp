@@ -37,19 +37,20 @@ var Version = "1.1.0-dev"
 
 // HTTPOptions configures LAN/Tailnet host allowlisting, QR pairing metadata, Control SSE, and embedded Hub routes.
 type HTTPOptions struct {
-	AllowLAN       bool
-	AllowTailnet   bool
-	Stateful       bool
-	LANURL         string
-	TailscaleURL   string
-	TLSFingerprint string
-	TLSCertSHA256  string
-	Handle         string
-	Headless       bool
-	Hub            *hub.Manager
-	Events         *EventBroker
-	Tracker        *tools.ExecutionTracker
-	OnCancelAll    func()
+	AllowLAN        bool
+	AllowTailnet    bool
+	Stateful        bool
+	StreamKeepAlive time.Duration
+	LANURL          string
+	TailscaleURL    string
+	TLSFingerprint  string
+	TLSCertSHA256   string
+	Handle          string
+	Headless        bool
+	Hub             *hub.Manager
+	Events          *EventBroker
+	Tracker         *tools.ExecutionTracker
+	OnCancelAll     func()
 }
 
 // NewMCPServer constructs the MCP server and registers all tool packs, resources, prompts, tasks, and optional Hub meta-router.
@@ -138,14 +139,18 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 	renderedDashboardHTML := strings.Replace(localDashboardHTML, "__HARMONY_CSRF_TOKEN__", csrfToken, 1)
 
 	// 2. Streamable HTTP MCP endpoint protected by OAuth 2.1 Bearer verification + strict Host allowlist.
+	streamOpts := &mcp.StreamableHTTPOptions{
+		Stateless:                  !opts.Stateful,
+		DisableLocalhostProtection: true,
+	}
+	if opts.StreamKeepAlive != 0 {
+		streamOpts.StreamKeepAlive = opts.StreamKeepAlive
+	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *mcp.Server {
 			return mcpSrv
 		},
-		&mcp.StreamableHTTPOptions{
-			Stateless:                  !opts.Stateful,
-			DisableLocalhostProtection: true,
-		},
+		streamOpts,
 	)
 	mux.Handle("/mcp", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(mcpHandler)))
 

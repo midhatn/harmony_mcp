@@ -165,6 +165,7 @@ Use `--tls` to enable self-signed ECDSA P-256 HTTPS + `cert_sha256` TOFU QR with
 
 ```text
 harmony-mcp start    Run the MCP server (--lan, --tls, --tls-ephemeral, --tunnel, --handle, --headless, --hub-config, --transport, --profile, --tray, --stateful)
+harmony-mcp service  Install, uninstall, or inspect user-level autostart service (systemd --user / launchd / Windows Task Scheduler or Startup)
 harmony-mcp init     Generate default config.yaml
 harmony-mcp doctor   Check OS, DPI, shell, tunnels, LAN IP, config, and OAuth store
 harmony-mcp revoke   Revoke all paired OAuth clients and active tokens

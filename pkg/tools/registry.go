@@ -18,15 +18,16 @@ import (
 
 // Dependencies bundles shared runtime services injected into every tool pack.
 type Dependencies struct {
-	Policy      *policy.Engine
-	Platform    platform.Platform
-	Transport   string // "http" or "stdio"
-	PublicURL   string // optional external HTTPS base URL (used for icon URLs)
-	QuranDBPath string // optional local offline canonical Quran corpus (Tanzil UTF-8/XML or HQUR v1 .q4qr)
-	Headless    bool   // when true, desktop GUI/window tools are hidden
-	Tracker     *ExecutionTracker
-	OnActivity  func(toolName, label string)
-	Registry    *Registry // populated by Register, used by the batch tool
+	Policy                    *policy.Engine
+	Platform                  platform.Platform
+	Transport                 string        // "http" or "stdio"
+	PublicURL                 string        // optional external HTTPS base URL (used for icon URLs)
+	QuranDBPath               string        // optional local offline canonical Quran corpus (Tanzil UTF-8/XML or HQUR v1 .q4qr)
+	Headless                  bool          // when true, desktop GUI/window tools are hidden
+	ProgressHeartbeatInterval time.Duration // optional interval for long-running shell notifications/progress heartbeats (default 30s)
+	Tracker                   *ExecutionTracker
+	OnActivity                func(toolName, label string)
+	Registry                  *Registry // populated by Register, used by the batch tool
 }
 
 // ToolInvoker executes a registered tool with decoded JSON-style arguments.

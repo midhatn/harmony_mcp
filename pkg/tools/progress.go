@@ -15,6 +15,18 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// DefaultProgressHeartbeatInterval is the default interval for emitting MCP
+// notifications/progress heartbeats while long-running shell commands execute.
+const DefaultProgressHeartbeatInterval = 30 * time.Second
+
+// EffectiveProgressHeartbeatInterval returns d if positive, or DefaultProgressHeartbeatInterval (30s).
+func EffectiveProgressHeartbeatInterval(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return DefaultProgressHeartbeatInterval
+}
+
 // ProgressFunc reports live tool execution progress to the active MCP session.
 type ProgressFunc func(progress, total float64, message string)
 

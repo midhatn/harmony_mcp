@@ -1232,3 +1232,285 @@ func TestDashboardCSRFProtectionAndRemoteKillSwitchIsolation(t *testing.T) {
 		u()
 	}
 }
+
+func TestStreamableHTTPSSEProgressHeartbeatAndStillRunningCursor(t *testing.T) {
+	for _, stateful := range []bool{false, true} {
+		mode := "stateless"
+		if stateful {
+			mode = "stateful"
+		}
+		t.Run(mode, func(t *testing.T) {
+			runStreamableHTTPSSEProgressTest(t, stateful)
+		})
+	}
+}
+
+func runStreamableHTTPSSEProgressTest(t *testing.T, stateful bool) {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	defer pol.Close()
+
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatalf("auth.NewServer: %v", err)
+	}
+
+	tracker := tools.NewExecutionTracker()
+	defer tracker.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:                    pol,
+		Platform:                  platform.New(),
+		Transport:                 "http",
+		Headless:                  true,
+		ProgressHeartbeatInterval: 50 * time.Millisecond,
+		Tracker:                   tracker,
+	})
+	ts := httptest.NewServer(NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, HTTPOptions{
+		Stateful:        stateful,
+		Tracker:         tracker,
+		StreamKeepAlive: 5 * time.Second,
+	}))
+	defer ts.Close()
+
+	// Pair to obtain a valid OAuth 2.1 Bearer access token.
+	pin, _ := authSrv.PairingSecret()
+	pairBody, _ := json.Marshal(map[string]any{"pin": pin, "client_name": "Harmony Android"})
+	pairResp, err := http.Post(ts.URL+"/oauth/pair", "application/json", bytes.NewReader(pairBody))
+	if err != nil || pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /oauth/pair failed: err=%v resp=%+v", err, pairResp)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&tok)
+	pairResp.Body.Close()
+
+	type sseProgressFrame struct {
+		ProgressToken any     `json:"progressToken"`
+		Progress      float64 `json:"progress"`
+		Total         float64 `json:"total"`
+		Message       string  `json:"message"`
+	}
+
+	var mcpSessionID string
+	postMCP := func(reqID int, method string, params map[string]any) (progress []sseProgressFrame, rpcResult json.RawMessage) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"method":  method,
+			"params":  params,
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if mcpSessionID != "" {
+			req.Header.Set("Mcp-Session-Id", mcpSessionID)
+		}
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp (%s): %v", method, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := json.Marshal(resp.Header)
+			t.Fatalf("POST /mcp (%s) status=%d headers=%s", method, resp.StatusCode, string(raw))
+		}
+		if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+			mcpSessionID = sid
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+			t.Fatalf("expected Streamable HTTP text/event-stream response, got Content-Type=%q", ct)
+		}
+
+		// Parse SSE events incrementally, mirroring Harmony Android McpProtocol.kt readSseStream().
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		var dataLines []string
+		flushEvent := func() {
+			if len(dataLines) == 0 {
+				return
+			}
+			payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			dataLines = dataLines[:0]
+			if payload == "" {
+				return
+			}
+			var msg struct {
+				JSONRPC string          `json:"jsonrpc"`
+				ID      any             `json:"id"`
+				Method  string          `json:"method"`
+				Params  json.RawMessage `json:"params"`
+				Result  json.RawMessage `json:"result"`
+				Error   json.RawMessage `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(payload), &msg); err != nil {
+				t.Fatalf("invalid JSON-RPC SSE payload: %v (%s)", err, payload)
+			}
+			if msg.Method == "notifications/progress" {
+				var p sseProgressFrame
+				if err := json.Unmarshal(msg.Params, &p); err != nil {
+					t.Fatalf("invalid notifications/progress params: %v (%s)", err, string(msg.Params))
+				}
+				progress = append(progress, p)
+			}
+			if len(msg.Error) > 0 {
+				t.Fatalf("JSON-RPC error on %s: %s", method, string(msg.Error))
+			}
+			if len(msg.Result) > 0 {
+				rpcResult = msg.Result
+			}
+		}
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				flushEvent()
+				continue
+			}
+			if strings.HasPrefix(line, "data:") {
+				dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+			}
+		}
+		flushEvent()
+		if err := sc.Err(); err != nil {
+			t.Fatalf("SSE scanner error: %v", err)
+		}
+		if len(rpcResult) == 0 {
+			t.Fatalf("missing JSON-RPC result in SSE stream for %s", method)
+		}
+		return progress, rpcResult
+	}
+
+	if stateful {
+		_, _ = postMCP(1, "initialize", map[string]any{
+			"protocolVersion": "2025-11-25",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "Harmony Android", "version": "4.1.0"},
+		})
+		if mcpSessionID == "" {
+			t.Fatalf("expected Mcp-Session-Id header in stateful mode")
+		}
+	}
+
+	shName := "sh"
+	cmdStr := "echo sse-chunk-1; sleep 0.5; echo sse-chunk-2"
+	if runtime.GOOS == "windows" {
+		shName = "cmd"
+		cmdStr = "echo sse-chunk-1 & ping -n 2 127.0.0.1 >nul & echo sse-chunk-2"
+	}
+
+	// 1. Long shell_exec with wait_ms=220ms and _meta.progressToken emits SSE notifications/progress heartbeats
+	//    matching Harmony Android McpProtocol.kt and returns structured still_running + session_id + cursor.
+	prog1, res1 := postMCP(101, "tools/call", map[string]any{
+		"name": "shell_exec",
+		"arguments": map[string]any{
+			"shell":       shName,
+			"command":     cmdStr,
+			"wait_ms":     220,
+			"timeout_sec": 30,
+		},
+		"_meta": map[string]any{
+			"progressToken": "android-hb-101",
+		},
+	})
+	if len(prog1) < 3 {
+		t.Fatalf("expected >= 3 SSE notifications/progress frames over Streamable HTTP, got %d (%+v)", len(prog1), prog1)
+	}
+	for i, p := range prog1 {
+		if p.ProgressToken != "android-hb-101" {
+			t.Fatalf("progress frame #%d token=%v want android-hb-101", i, p.ProgressToken)
+		}
+		if strings.TrimSpace(p.Message) == "" {
+			t.Fatalf("progress frame #%d missing message: %+v", i, p)
+		}
+	}
+
+	var toolRes1 struct {
+		StructuredContent struct {
+			StillRunning bool   `json:"still_running"`
+			Status       string `json:"status"`
+			SessionID    string `json:"session_id"`
+			Cursor       int64  `json:"cursor"`
+			Stdout       string `json:"stdout"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(res1, &toolRes1); err != nil {
+		t.Fatalf("decode shell_exec result: %v (%s)", err, string(res1))
+	}
+	sc1 := toolRes1.StructuredContent
+	if !sc1.StillRunning || sc1.Status != "still_running" || sc1.SessionID == "" {
+		t.Fatalf("expected still_running + session_id in Streamable HTTP result, got %s", string(res1))
+	}
+
+	// 2. Continuation poll via shell_session_send over Streamable HTTP SSE with _meta.progressToken
+	//    streams heartbeats while waiting and completes cleanly with exit_code=0.
+	combined := sc1.Stdout
+	cur := sc1.Cursor
+	totalPollProgress := 0
+	var done bool
+	deadline := time.Now().Add(6 * time.Second)
+	for reqID := 102; !done && time.Now().Before(deadline); reqID++ {
+		progN, resN := postMCP(reqID, "tools/call", map[string]any{
+			"name": "shell_session_send",
+			"arguments": map[string]any{
+				"session_id": sc1.SessionID,
+				"cursor":     cur,
+				"wait_ms":    200,
+			},
+			"_meta": map[string]any{
+				"progressToken": "android-hb-poll",
+			},
+		})
+		for _, p := range progN {
+			if p.ProgressToken == "android-hb-poll" {
+				totalPollProgress++
+			}
+		}
+		var pollOut struct {
+			StructuredContent struct {
+				Output       string `json:"output"`
+				Running      bool   `json:"running"`
+				StillRunning bool   `json:"still_running"`
+				Status       string `json:"status"`
+				Cursor       int64  `json:"cursor"`
+				ExitCode     *int   `json:"exit_code"`
+			} `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(resN, &pollOut); err != nil {
+			t.Fatalf("decode poll result: %v (%s)", err, string(resN))
+		}
+		combined += pollOut.StructuredContent.Output
+		cur = pollOut.StructuredContent.Cursor
+		if !pollOut.StructuredContent.Running {
+			done = true
+			if pollOut.StructuredContent.StillRunning || pollOut.StructuredContent.Status != "exited" {
+				t.Fatalf("expected exited status at completion, got %s", string(resN))
+			}
+			if pollOut.StructuredContent.ExitCode == nil || *pollOut.StructuredContent.ExitCode != 0 {
+				t.Fatalf("expected exit_code=0 at completion, got %s", string(resN))
+			}
+		}
+	}
+	if !done {
+		t.Fatalf("Streamable HTTP cursor continuation never reached exited state; combined=%q", combined)
+	}
+	if totalPollProgress < 1 {
+		t.Fatalf("expected >= 1 notifications/progress heartbeat during Streamable HTTP shell_session_send wait, got %d", totalPollProgress)
+	}
+	if !strings.Contains(combined, "sse-chunk-1") || !strings.Contains(combined, "sse-chunk-2") {
+		t.Fatalf("expected lossless SSE continuation output with both chunks, got %q", combined)
+	}
+}

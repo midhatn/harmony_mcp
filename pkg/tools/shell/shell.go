@@ -59,11 +59,13 @@ func CleanupSpillFiles() {
 
 // Register adds shell, interactive session, and process management tools to the MCP server.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
+	mgr := newSessionManager()
 	if deps.Tracker != nil {
 		deps.Tracker.RegisterCleanup(CleanupSpillFiles)
+		deps.Tracker.RegisterCleanup(mgr.Close)
 	}
-	registerShellExec(srv, deps)
-	registerInteractiveSessions(srv, deps)
+	registerShellExec(srv, deps, mgr)
+	registerInteractiveSessions(srv, deps, mgr)
 	registerProcessList(srv, deps)
 	registerProcessKill(srv, deps)
 }
@@ -73,6 +75,7 @@ type shellExecInput struct {
 	Shell      string            `json:"shell,omitempty" jsonschema:"Optional shell to use: powershell (default on Windows), pwsh, cmd, or sh"`
 	Cwd        string            `json:"cwd,omitempty" jsonschema:"Optional working directory for the command"`
 	TimeoutSec int               `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (default from config, max 600)"`
+	WaitMs     int               `json:"wait_ms,omitempty" jsonschema:"Optional initial wait budget in milliseconds before returning still_running with a session_id and cursor for continuation via shell_session_send (0 waits until completion or timeout_sec)"`
 	Env        map[string]string `json:"env,omitempty" jsonschema:"Optional extra environment variables to inject"`
 }
 
@@ -81,17 +84,21 @@ type shellExecOutput struct {
 	Stdout          string `json:"stdout"`
 	Stderr          string `json:"stderr"`
 	TimedOut        bool   `json:"timed_out"`
+	StillRunning    bool   `json:"still_running,omitempty"`
+	Status          string `json:"status,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	Cursor          int64  `json:"cursor,omitempty"`
 	Truncated       bool   `json:"truncated,omitempty"`
 	FullOutputLog   string `json:"full_output_log,omitempty"`
 	StderrOutputLog string `json:"stderr_output_log,omitempty"`
 	DurationMs      int64  `json:"duration_ms"`
 }
 
-func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
+func registerShellExec(srv *mcp.Server, deps tools.Dependencies, mgr *sessionManager) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "shell_exec",
 		Title:       "Execute Shell Command",
-		Description: "Execute a command in PowerShell, cmd, or sh on the host computer and return stdout, stderr, and exit code. Emits live progress notifications during long runs and cleans up entire child process trees on cancellation.",
+		Description: "Execute a command in PowerShell, cmd, or sh on the host computer and return stdout, stderr, and exit code. Emits periodic notifications/progress heartbeats during long runs, supports optional wait_ms to hand off long commands with still_running + session_id + cursor for shell_session_send continuation, and cleans up entire child process trees on cancellation.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Execute Shell Command",
 			ReadOnlyHint:    false,
@@ -122,6 +129,13 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		}
 		if timeoutSec > 600 {
 			timeoutSec = 600
+		}
+
+		if in.WaitMs < 0 {
+			return out, errors.New("wait_ms must be >= 0")
+		}
+		if in.WaitMs > 0 {
+			return runShellExecWithWaitBudget(ctx, deps, mgr, in, timeoutSec)
 		}
 
 		execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -211,10 +225,14 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			pump(stderrPipe, stderrCap)
 		}()
 
-		// Periodic live progress reporter over MCP notifications/progress.
+		// Periodic live progress heartbeat over MCP notifications/progress (default 30s, configurable).
+		hbInterval := tools.EffectiveProgressHeartbeatInterval(deps.ProgressHeartbeatInterval)
 		progressDone := make(chan struct{})
+		var progressWG sync.WaitGroup
+		progressWG.Add(1)
 		go func() {
-			ticker := time.NewTicker(1200 * time.Millisecond)
+			defer progressWG.Done()
+			ticker := time.NewTicker(hbInterval)
 			defer ticker.Stop()
 			step := 1.0
 			for {
@@ -237,6 +255,7 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		pumpWG.Wait()
 		waitErr := cmd.Wait()
 		close(progressDone)
+		progressWG.Wait()
 		close(doneCh)
 		out.DurationMs = time.Since(start).Milliseconds()
 
@@ -252,6 +271,7 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			out.TimedOut = true
 			out.ExitCode = -1
+			out.Status = "timed_out"
 		} else if errors.Is(execCtx.Err(), context.Canceled) {
 			stdoutCap.Close()
 			stderrCap.Close()
@@ -260,11 +280,14 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			var exitErr *exec.ExitError
 			if errors.As(waitErr, &exitErr) {
 				out.ExitCode = exitErr.ExitCode()
+				out.Status = "completed"
 			} else {
 				stdoutCap.Close()
 				stderrCap.Close()
 				return out, fmt.Errorf("shell %q failed: %w", bin, waitErr)
 			}
+		} else {
+			out.Status = "completed"
 		}
 
 		stdoutStr, trunc1, log1 := stdoutCap.Finalize()
@@ -284,6 +307,219 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 
 		return out, nil
 	})
+}
+
+func runShellExecWithWaitBudget(
+	ctx context.Context,
+	deps tools.Dependencies,
+	mgr *sessionManager,
+	in shellExecInput,
+	timeoutSec int,
+) (shellExecOutput, error) {
+	var out shellExecOutput
+	waitMs := in.WaitMs
+	maxWait := timeoutSec * 1000
+	if waitMs > maxWait {
+		waitMs = maxWait
+	}
+
+	bin, args := resolveShell(in.Shell, in.Command)
+	cmd := exec.Command(bin, args...)
+	configureProcessGroup(cmd)
+	if in.Cwd != "" {
+		cmd.Dir = in.Cwd
+	}
+	if len(in.Env) > 0 {
+		env := os.Environ()
+		for k, v := range in.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return out, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return out, fmt.Errorf("stderr pipe: %w", err)
+	}
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return out, fmt.Errorf("failed to start shell %q: %w", bin, err)
+	}
+
+	pg := attachProcessGroup(cmd)
+	execCtx, execCancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+
+	sess := &interactiveSession{
+		id:          newSessionID(),
+		shellName:   bin,
+		cmd:         cmd,
+		pg:          pg,
+		doneCh:      make(chan struct{}),
+		cancelExec:  execCancel,
+		stdinClosed: true,
+	}
+
+	go func() {
+		select {
+		case <-execCtx.Done():
+			pg.Kill()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-sess.doneCh:
+		}
+	}()
+
+	var pumps sync.WaitGroup
+	pumps.Add(2)
+	go func() {
+		defer pumps.Done()
+		sess.pumpStream(stdoutPipe, "stdout")
+	}()
+	go func() {
+		defer pumps.Done()
+		sess.pumpStream(stderrPipe, "stderr")
+	}()
+	go func() {
+		pumps.Wait()
+		waitErr := cmd.Wait()
+		timedOut := errors.Is(execCtx.Err(), context.DeadlineExceeded)
+		execCancel()
+		if sess.pg != nil {
+			sess.pg.Close()
+		}
+		sess.markExited(waitErr, timedOut)
+		close(sess.doneCh)
+	}()
+
+	tools.ReportProgress(ctx, 0, 0, "Started: "+summarizeCommand(in.Command))
+
+	hbInterval := tools.EffectiveProgressHeartbeatInterval(deps.ProgressHeartbeatInterval)
+	waitTimer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	defer waitTimer.Stop()
+	hbTicker := time.NewTicker(hbInterval)
+	defer hbTicker.Stop()
+
+	maxBytes := deps.Policy.Config().MaxOutputBytes
+	hbStep := 1.0
+
+	for {
+		select {
+		case <-sess.doneCh:
+			out.DurationMs = time.Since(start).Milliseconds()
+			sess.mu.Lock()
+			rawOut := sess.initStdout.String()
+			rawErr := sess.initStderr.String()
+			exitCode := sess.exitCode
+			waitErr := sess.exitErr
+			sess.mu.Unlock()
+
+			stdoutStr, trunc1, log1 := truncateOutput(rawOut, maxBytes, "stdout")
+			stderrStr, trunc2, log2 := truncateOutput(rawErr, max(maxBytes/2, 1024), "stderr")
+			out.Stdout = stdoutStr
+			out.Stderr = stderrStr
+			out.Truncated = trunc1 || trunc2
+			if log1 != "" {
+				out.FullOutputLog = log1
+			}
+			if log2 != "" {
+				if out.FullOutputLog == "" {
+					out.FullOutputLog = log2
+				}
+				out.StderrOutputLog = log2
+			}
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				out.TimedOut = true
+				out.ExitCode = -1
+				out.Status = "timed_out"
+			} else if waitErr != nil {
+				var exitErr *exec.ExitError
+				if errors.As(waitErr, &exitErr) {
+					out.ExitCode = exitErr.ExitCode()
+					out.Status = "completed"
+				} else {
+					return out, fmt.Errorf("shell %q failed: %w", bin, waitErr)
+				}
+			} else {
+				out.ExitCode = exitCode
+				out.Status = "completed"
+			}
+			tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Completed in %dms", out.DurationMs))
+			return out, nil
+
+		case <-ctx.Done():
+			_ = sess.close()
+			<-sess.doneCh
+			return out, ctx.Err()
+
+		case <-hbTicker.C:
+			line, totalBytes := sess.progressSnapshot()
+			msg := line
+			if msg == "" {
+				msg = fmt.Sprintf("Running (%s, %d bytes)...", time.Since(start).Round(time.Millisecond), totalBytes)
+			}
+			tools.ReportProgress(ctx, hbStep, 0, msg)
+			hbStep++
+
+		case <-waitTimer.C:
+			if err := mgr.registerExisting(sess); err != nil {
+				_ = sess.close()
+				<-sess.doneCh
+				return out, err
+			}
+
+			sess.mu.Lock()
+			if sess.exited {
+				// Command finished just as waitTimer fired; clean up and return completed output.
+				rawOut := sess.initStdout.String()
+				rawErr := sess.initStderr.String()
+				exitCode := sess.exitCode
+				sess.mu.Unlock()
+				mgr.remove(sess.id)
+
+				out.DurationMs = time.Since(start).Milliseconds()
+				if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+					out.TimedOut = true
+					out.ExitCode = -1
+					out.Status = "timed_out"
+				} else {
+					out.ExitCode = exitCode
+					out.Status = "completed"
+				}
+				out.Stdout, out.Truncated = truncateInlineOutput(rawOut, maxBytes)
+				var truncErr bool
+				out.Stderr, truncErr = truncateInlineOutput(rawErr, max(maxBytes/2, 1024))
+				out.Truncated = out.Truncated || truncErr
+				tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Completed in %dms", out.DurationMs))
+				return out, nil
+			}
+			sess.promoted = true
+			cursor := sess.totalBytes
+			sess.readCursor = cursor
+			rawOut := sess.initStdout.String()
+			rawErr := sess.initStderr.String()
+			sess.initStdout.Reset()
+			sess.initStderr.Reset()
+			sess.mu.Unlock()
+
+			out.DurationMs = time.Since(start).Milliseconds()
+			out.StillRunning = true
+			out.Status = "still_running"
+			out.SessionID = sess.id
+			out.Cursor = cursor
+			var trunc1, trunc2 bool
+			out.Stdout, trunc1 = truncateInlineOutput(rawOut, maxBytes)
+			out.Stderr, trunc2 = truncateInlineOutput(rawErr, max(maxBytes/2, 1024))
+			out.Truncated = trunc1 || trunc2
+			tools.ReportProgress(ctx, hbStep, 0, fmt.Sprintf("Still running (session=%s, cursor=%d)", sess.id, cursor))
+			return out, nil
+		}
+	}
 }
 
 // boundedStream captures command output in bounded RAM (at most maxBytes head + maxBytes/3 tail),

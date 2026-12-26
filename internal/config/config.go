@@ -78,15 +78,16 @@ func (u UIConfig) SmoothMouseActive() bool {
 
 // ServerConfig configures the local HTTP listener, LAN TLS/mDNS mode, and external base URL.
 type ServerConfig struct {
-	Host         string `yaml:"host"`
-	Port         int    `yaml:"port"`
-	PublicURL    string `yaml:"public_url"`
-	LAN          bool   `yaml:"lan"`
-	TLS          bool   `yaml:"tls"`
-	TLSEphemeral bool   `yaml:"tls_ephemeral,omitempty"`
-	Handle       string `yaml:"handle"`
-	Headless     bool   `yaml:"headless"`
-	Stateful     bool   `yaml:"stateful"`
+	Host                 string `yaml:"host"`
+	Port                 int    `yaml:"port"`
+	PublicURL            string `yaml:"public_url"`
+	LAN                  bool   `yaml:"lan"`
+	TLS                  bool   `yaml:"tls"`
+	TLSEphemeral         bool   `yaml:"tls_ephemeral,omitempty"`
+	Handle               string `yaml:"handle"`
+	Headless             bool   `yaml:"headless"`
+	Stateful             bool   `yaml:"stateful"`
+	ProgressHeartbeatSec int    `yaml:"progress_heartbeat_sec,omitempty"`
 }
 
 // TunnelConfig configures optional automatic HTTPS tunnel launching.
@@ -203,9 +204,10 @@ func DefaultConfig() *Config {
 	t := true
 	return &Config{
 		Server: ServerConfig{
-			Host:   "127.0.0.1",
-			Port:   8765,
-			Handle: DefaultHandle(false),
+			Host:                 "127.0.0.1",
+			Port:                 8765,
+			Handle:               DefaultHandle(false),
+			ProgressHeartbeatSec: 30,
 		},
 		Tunnel: TunnelConfig{
 			Provider: "none",
@@ -332,6 +334,11 @@ func (c *Config) applyEnvOverrides() {
 			c.Server.Headless = b
 		}
 	}
+	if v := firstEnv("HARMONY_MCP_PROGRESS_HEARTBEAT_SEC"); v != "" {
+		if sec, err := strconv.Atoi(v); err == nil {
+			c.Server.ProgressHeartbeatSec = sec
+		}
+	}
 	if v := firstEnv("HARMONY_MCP_TUNNEL", "GEMINI_PC_MCP_TUNNEL"); v != "" {
 		c.Tunnel.Provider = v
 	}
@@ -352,6 +359,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Server.Port == 0 {
 		c.Server.Port = 8765
+	}
+	if c.Server.ProgressHeartbeatSec == 0 {
+		c.Server.ProgressHeartbeatSec = 30
 	}
 	c.Server.PublicURL = strings.TrimRight(strings.TrimSpace(c.Server.PublicURL), "/")
 	c.Server.Handle = strings.TrimPrefix(strings.TrimSpace(c.Server.Handle), "@")
@@ -417,6 +427,9 @@ func (c *Config) applyDefaults() {
 func (c *Config) Validate() error {
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("invalid server.port %d: must be 1-65535", c.Server.Port)
+	}
+	if c.Server.ProgressHeartbeatSec < 0 {
+		return fmt.Errorf("invalid server.progress_heartbeat_sec %d: must be >= 0", c.Server.ProgressHeartbeatSec)
 	}
 	switch c.Tunnel.Provider {
 	case "none", "ngrok", "cloudflared", "tailscale", "tailscale-serve":
