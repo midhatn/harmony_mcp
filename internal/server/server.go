@@ -152,11 +152,11 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		},
 		streamOpts,
 	)
-	mux.Handle("/mcp", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(mcpHandler)))
+	mux.Handle("/mcp", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(maxPostBodyMiddleware(maxMCPRequestBodyBytes, mcpHandler))))
 
 	// 3. Per-server embedded stdio MCP Hub routes (/mcp/s/{name}), Bearer + Host protected.
 	if opts.Hub != nil {
-		mux.Handle("/mcp/s/", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(opts.Hub)))
+		mux.Handle("/mcp/s/", allowedHostMiddleware(authSrv, opts, authSrv.RequireBearerMiddleware(maxPostBodyMiddleware(maxMCPRequestBodyBytes, opts.Hub))))
 	}
 
 	// 4. Bearer-authenticated Control SSE + remote kill-switch / cancel_all + Hub server listing.
@@ -446,6 +446,23 @@ func mcpURLFromPublic(pub string) string {
 		return ""
 	}
 	return strings.TrimRight(pub, "/") + "/mcp"
+}
+
+const maxMCPRequestBodyBytes = 16 * 1024 * 1024 // 16 MiB cap on JSON-RPC POST bodies
+
+// maxPostBodyMiddleware bounds JSON-RPC POST request bodies to prevent memory exhaustion
+// from oversized or malformed payloads while leaving GET SSE streams untouched.
+func maxPostBodyMiddleware(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.Body != nil {
+			if r.ContentLength > limit {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // allowedHostMiddleware prevents DNS rebinding while permitting loopback, the configured public

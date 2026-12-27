@@ -2,6 +2,7 @@ package fs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -50,6 +51,54 @@ type fsReadOutput struct {
 	EndLine    int    `json:"end_line,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Content    string `json:"content"`
+}
+
+func readBoundedLine(br *bufio.Reader, maxKeep int) (line []byte, truncated bool, err error) {
+	if maxKeep <= 0 {
+		maxKeep = 32768
+	}
+	var buf []byte
+	for {
+		frag, rErr := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			hasNL := frag[len(frag)-1] == '\n'
+			content := frag
+			if hasNL {
+				content = frag[:len(frag)-1]
+			}
+			if len(buf) < maxKeep {
+				rem := maxKeep - len(buf)
+				if len(content) <= rem {
+					buf = append(buf, content...)
+				} else {
+					buf = append(buf, content[:rem]...)
+					truncated = true
+				}
+			} else if len(content) > 0 {
+				truncated = true
+			}
+			if hasNL {
+				return buf, truncated, nil
+			}
+		}
+		if errors.Is(rErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(rErr, io.EOF) {
+			return buf, truncated, io.EOF
+		}
+		return buf, truncated, rErr
+	}
+}
+
+func isLikelyBinaryFile(f *os.File) bool {
+	var sniff [512]byte
+	n, err := f.Read(sniff[:])
+	_, _ = f.Seek(0, io.SeekStart)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return true
+	}
+	return bytes.IndexByte(sniff[:n], 0) >= 0
 }
 
 func imageMIMEType(path string) string {
@@ -157,31 +206,77 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 		}
 
 		maxBytes := deps.Policy.Config().MaxOutputBytes
+		if maxBytes <= 0 {
+			maxBytes = 32768
+		}
 		var sb strings.Builder
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		br := bufio.NewReaderSize(f, 64*1024)
 
 		lineNo := 0
 		lastIncluded := 0
-		for sc.Scan() {
+		hitBudget := false
+		for {
+			lineBytes, lineTruncated, readErr := readBoundedLine(br, maxBytes+64)
+			if len(lineBytes) == 0 && errors.Is(readErr, io.EOF) {
+				break
+			}
 			lineNo++
 			if lineNo < startLine {
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				if readErr != nil {
+					return nil, readErr
+				}
 				continue
 			}
 			if lineNo > endLine {
 				out.Truncated = true
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				if readErr != nil {
+					return nil, readErr
+				}
 				continue
 			}
-			formatted := fmt.Sprintf("%d: %s\n", lineNo, sc.Text())
-			if sb.Len()+len(formatted) > maxBytes {
+			if !hitBudget {
+				lineStr := strings.TrimSuffix(string(lineBytes), "\r")
+				prefix := fmt.Sprintf("%d: ", lineNo)
+				if lineTruncated || sb.Len()+len(prefix)+len(lineStr)+1 > maxBytes {
+					out.Truncated = true
+					hitBudget = true
+					if sb.Len() == 0 {
+						// Always return a UTF-8-safe preview of the first requested line instead of empty output.
+						const suffix = "...[truncated]\n"
+						avail := maxBytes - len(prefix) - len(suffix)
+						if avail < 1 {
+							avail = max(maxBytes-len(prefix)-1, 1)
+							sb.WriteString(prefix)
+							sb.WriteString(policy.TruncateUTF8Bytes(lineStr, avail, ""))
+							sb.WriteByte('\n')
+						} else {
+							sb.WriteString(prefix)
+							sb.WriteString(policy.TruncateUTF8Bytes(lineStr, avail, ""))
+							sb.WriteString(suffix)
+						}
+						lastIncluded = lineNo
+					}
+				} else {
+					sb.WriteString(prefix)
+					sb.WriteString(lineStr)
+					sb.WriteByte('\n')
+					lastIncluded = lineNo
+				}
+			} else {
 				out.Truncated = true
-				continue
 			}
-			sb.WriteString(formatted)
-			lastIncluded = lineNo
-		}
-		if err := sc.Err(); err != nil {
-			return nil, err
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
 		}
 
 		out.TotalLines = lineNo
@@ -606,14 +701,21 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 			if fErr != nil {
 				return nil
 			}
+			if isLikelyBinaryFile(f) {
+				_ = f.Close()
+				return nil
+			}
 
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 32*1024), 1024*1024)
+			br := bufio.NewReaderSize(f, 32*1024)
 			lineNo := 0
 			hitLimit := false
-			for sc.Scan() {
+			for {
+				lineBytes, _, rErr := readBoundedLine(br, 1024*1024)
+				if len(lineBytes) == 0 && errors.Is(rErr, io.EOF) {
+					break
+				}
 				lineNo++
-				line := sc.Text()
+				line := strings.TrimSuffix(string(lineBytes), "\r")
 				if rx.MatchString(line) {
 					if len(out.Matches) >= limit {
 						hitLimit = true
@@ -621,6 +723,9 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 					}
 					snip := policy.TruncateUTF8Bytes(line, 200, "...")
 					out.Matches = append(out.Matches, searchMatch{Path: p, Line: lineNo, Snippet: snip})
+				}
+				if rErr != nil {
+					break
 				}
 			}
 			_ = f.Close()

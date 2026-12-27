@@ -40,20 +40,21 @@ type interactiveSession struct {
 	stdinClosed bool
 	pendingLine string
 
-	mu         sync.Mutex
-	history    []byte // retained output tail starting at baseOffset
-	baseOffset int64  // monotonic byte offset of history[0]
-	totalBytes int64  // monotonic byte offset at end of history (= baseOffset + len(history))
-	readCursor int64  // implicit cursor for legacy polls that omit cursor
-	lastLine   string
-	promoted   bool
-	initStdout bytes.Buffer
-	initStderr bytes.Buffer
-	exited     bool
-	exitedAt   time.Time
-	exitErr    error
-	exitCode   int
-	hasExit    bool
+	mu            sync.Mutex
+	history       []byte // retained output tail starting at baseOffset
+	baseOffset    int64  // monotonic byte offset of history[0]
+	totalBytes    int64  // monotonic byte offset at end of history (= baseOffset + len(history))
+	readCursor    int64  // implicit cursor for legacy polls that omit cursor
+	lastLine      string
+	promoted      bool
+	initStdout    bytes.Buffer
+	initStderr    bytes.Buffer
+	initTruncated bool
+	exited        bool
+	exitedAt      time.Time
+	exitErr       error
+	exitCode      int
+	hasExit       bool
 }
 
 func newSessionID() string {
@@ -75,11 +76,21 @@ func (s *interactiveSession) appendOutput(chunk []byte, stream string) {
 			if s.initStdout.Len() < maxSessionHistoryBytes {
 				take := min(len(chunk), maxSessionHistoryBytes-s.initStdout.Len())
 				_, _ = s.initStdout.Write(chunk[:take])
+				if take < len(chunk) {
+					s.initTruncated = true
+				}
+			} else {
+				s.initTruncated = true
 			}
 		case "stderr":
 			if s.initStderr.Len() < maxSessionHistoryBytes {
 				take := min(len(chunk), maxSessionHistoryBytes-s.initStderr.Len())
 				_, _ = s.initStderr.Write(chunk[:take])
+				if take < len(chunk) {
+					s.initTruncated = true
+				}
+			} else {
+				s.initTruncated = true
 			}
 		}
 	}
@@ -266,6 +277,25 @@ func (s *interactiveSession) close() error {
 	return nil
 }
 
+// closeAndReap terminates the session process group and waits boundedly for cmd.Wait
+// to reap the child process so closed or cancelled sessions never leave zombies behind.
+func (s *interactiveSession) closeAndReap(timeout time.Duration) error {
+	_ = s.close()
+	if s.doneCh == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.doneCh:
+	case <-timer.C:
+	}
+	return nil
+}
+
 const (
 	maxConcurrentSessions = 10
 	maxRetainedExited     = 16
@@ -349,9 +379,15 @@ func (m *sessionManager) Close() {
 		delete(m.sessions, id)
 	}
 	m.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, s := range list {
-		_ = s.close()
+		wg.Add(1)
+		go func(sess *interactiveSession) {
+			defer wg.Done()
+			_ = sess.closeAndReap(2 * time.Second)
+		}(s)
 	}
+	wg.Wait()
 }
 
 func registerInteractiveSessions(srv *mcp.Server, deps tools.Dependencies, mgr *sessionManager) {
@@ -671,7 +707,7 @@ func registerSessionClose(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		if !ok {
 			return sessionCloseOutput{}, fmt.Errorf("unknown session_id %q", in.SessionID)
 		}
-		_ = sess.close()
+		_ = sess.closeAndReap(2 * time.Second)
 		return sessionCloseOutput{SessionID: in.SessionID, Status: "closed"}, nil
 	})
 }
