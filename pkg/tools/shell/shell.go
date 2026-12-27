@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -190,13 +189,13 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies, mgr *sessionMan
 		tools.ReportProgress(ctx, 0, 0, "Started: "+summarizeCommand(in.Command))
 
 		pump := func(r io.Reader, dst *boundedStream) {
-			br := bufio.NewReaderSize(r, 8192)
+			buf := make([]byte, 8192)
 			for {
-				chunk, readErr := br.ReadString('\n')
-				if len(chunk) > 0 {
-					dst.Write([]byte(chunk))
-					clean := cleanProgressLine(chunk)
-					if clean != "" {
+				n, readErr := r.Read(buf)
+				if n > 0 {
+					chunk := buf[:n]
+					dst.Write(chunk)
+					if clean := latestCleanLine(chunk); clean != "" {
 						tailMu.Lock()
 						lastLine = clean
 						lineCount++
@@ -450,6 +449,7 @@ func runShellExecWithWaitBudget(
 			sess.readCursor = cursor
 			rawOut := sess.initStdout.String()
 			rawErr := sess.initStderr.String()
+			initTrunc := sess.initTruncated
 			sess.initStdout.Reset()
 			sess.initStderr.Reset()
 			sess.mu.Unlock()
@@ -463,7 +463,7 @@ func runShellExecWithWaitBudget(
 			stderrStr, trunc2, log2 := truncateOutput(rawErr, max(maxBytes/2, 1024), "stderr")
 			out.Stdout = stdoutStr
 			out.Stderr = stderrStr
-			out.Truncated = trunc1 || trunc2
+			out.Truncated = trunc1 || trunc2 || initTrunc
 			if log1 != "" {
 				out.FullOutputLog = log1
 			}
@@ -492,6 +492,7 @@ func finalizeCompletedWaitBudgetExec(
 	sess.mu.Lock()
 	rawOut := sess.initStdout.String()
 	rawErr := sess.initStderr.String()
+	initTrunc := sess.initTruncated
 	exitCode := sess.exitCode
 	waitErr := sess.exitErr
 	sess.mu.Unlock()
@@ -500,7 +501,7 @@ func finalizeCompletedWaitBudgetExec(
 	stderrStr, trunc2, log2 := truncateOutput(rawErr, max(maxBytes/2, 1024), "stderr")
 	out.Stdout = stdoutStr
 	out.Stderr = stderrStr
-	out.Truncated = trunc1 || trunc2
+	out.Truncated = trunc1 || trunc2 || initTrunc
 	if log1 != "" {
 		out.FullOutputLog = log1
 	}

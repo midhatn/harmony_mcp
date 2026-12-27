@@ -1047,6 +1047,9 @@ var (
 	_, cimdBenchNet, _    = net.ParseCIDR("198.18.0.0/15")
 	_, cimdIETFProto, _   = net.ParseCIDR("192.0.0.0/24")
 	_, cimdIPv6Discard, _ = net.ParseCIDR("100::/64")
+	_, cimdNAT64WK, _     = net.ParseCIDR("64:ff9b::/96")
+	_, cimdNAT64Local, _  = net.ParseCIDR("64:ff9b:1::/48")
+	_, cimdIPv6Doc, _     = net.ParseCIDR("2001:db8::/32")
 )
 
 func isPublicSafeIP(ip net.IP) bool {
@@ -1070,7 +1073,7 @@ func isPublicSafeIP(ip net.IP) bool {
 			return false
 		}
 	} else {
-		if cimdIPv6Discard.Contains(ip) {
+		if cimdIPv6Discard.Contains(ip) || cimdNAT64WK.Contains(ip) || cimdNAT64Local.Contains(ip) || cimdIPv6Doc.Contains(ip) {
 			return false
 		}
 	}
@@ -1078,7 +1081,7 @@ func isPublicSafeIP(ip net.IP) bool {
 }
 
 func validateCIMDHost(host string) error {
-	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	h := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 		return errors.New("disallowed host")
