@@ -13,16 +13,16 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
 
 </div>
 
-`harmony-mcp` (`v1.1.0`) is a single pure-Go (`CGO_ENABLED=0`) binary derived from MIT-licensed [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-pc-mcp) (see [NOTICE](NOTICE)). No Python, no Node.js, no Docker, and no third-party cloud relay required.
+`harmony-mcp` (`v1.2.0+`) is a single pure-Go (`CGO_ENABLED=0`) binary derived from MIT-licensed [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-pc-mcp) (see [NOTICE](NOTICE)). No Python, no Node.js, no Docker, and no third-party cloud relay required.
 
 ## Harmony 4-Repo Ecosystem (Source of Truth)
 
 | Repository / Hub | Role | Release | License |
 | --- | --- | :---: | --- |
-| [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) | Bare-metal Hexagon v81/v79/v85 DSP & ARM64 C11 5-pillar runtime (`q4-npu`, Image, OCR, Voice, Reflex) | `v3.0.0` | Apache-2.0 |
-| [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) | **Harmony: Offline Private AI** Android app (`@me` client, Google Play + Sideload) | `v3.0.0` | Apache-2.0 |
-| [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) | Quantized `.q4*` weights, `manifest.json` & `SHA256SUMS` (Hugging Face Hub) | `v3.0.0` | Apache-2.0 / MIT / AudarAI Open License v1.0 |
-| [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) *(this repo)* | Zero-cloud pure-Go computer-use server & universal `stdio` MCP Hub (`@pc` / `@mac` / `@server`) | `v1.1.0` | MIT |
+| [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) | Bare-metal Hexagon `v81`/`v79`/`v85` DSP & ARM64 C11 6-pillar runtime (`q4-npu`, Image, OCR, Voice, Audio-Visual Video, Reflex) | [`v4.1.0`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.1.0) | Apache-2.0 |
+| [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) | **Harmony: Offline Private AI** Android app (`@me` client, live on Google Play Closed Testing + GitHub Sideload) | [`v4.1.0`](https://github.com/midhatn/harmony-android/releases/tag/v4.1.0) | Apache-2.0 |
+| [`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4) | 3-Option `.q4*` model hub (`core/`, `voice/`, `image/`), `manifest.json` & `manifests/SHA256SUMS.json` (Hugging Face Hub) | `v4.1.0` | Apache-2.0 / MIT / BSD-2-Clause / CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0 |
+| [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) *(this repo)* | Zero-cloud pure-Go computer-use server & universal `stdio` MCP Hub (`@pc` / `@mac` / `@server`) | [`v1.2.0`](https://github.com/midhatn/harmony_mcp/releases/tag/v1.2.0) | MIT |
 
 ## What makes Harmony MCP different
 
