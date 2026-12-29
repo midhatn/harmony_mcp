@@ -19,15 +19,30 @@ Major additions in Harmony MCP (MIT-licensed, pure-Go CGO_ENABLED=0) include:
     summarize_workspace), and cancellable tasks (tasks/get, tasks/cancel,
     tasks/list)
   - Indirect prompt-injection sanitizer stripping Unicode Cf/Cc/bidi/Tag control
-    characters from clipboard, window, and UI metadata (internal/sanitize)
-  - Live MCP progress notifications with Win32 Job Object / Unix process-group
-    process-tree cleanup and bidirectional SSE control sync
+    characters and defusing ChatML/tool-call breakout delimiters from clipboard,
+    window, and UI metadata (internal/sanitize)
+  - Live MCP progress notifications with bounded streaming shell still_running
+    cursor + spill logs, Win32 Job Object / Unix process-group process-tree
+    cleanup, and Last-Event-ID bidirectional SSE control sync
+  - Native pure-Go OOXML Office document tools (pkg/tools/office: .docx/.xlsx/.pptx)
+    with workspace sandbox, zip-bomb/zip-slip, and XXE hardening
+  - User-level autostart service daemon (internal/service: systemd --user,
+    macOS launchd, Windows Task Scheduler / Startup)
   - Cross-platform Windows (Win32/UIA), Linux (X11/Wayland + /proc), macOS
     (screencapture/osascript/pbcopy), and --headless server drivers
   - Embedded universal stdio MCP Hub (/mcp/s/{name} + 3-tool meta-router)
   - 100%-offline zero-corruption Quran verification MCP tool suite
     (pkg/tools/quran: quran_grounding_rules, quran_lookup_ayah, quran_verify_quote,
     quran_search_offline, quran_metadata) with U+06DD End-of-Ayah sanitizer carve-out
+
+Third-Party Go Module Attributions (see go.mod):
+  - github.com/modelcontextprotocol/go-sdk (MIT)
+  - github.com/google/jsonschema-go (Apache-2.0)
+  - github.com/skip2/go-qrcode (MIT)
+  - gopkg.in/yaml.v3 (MIT / Apache-2.0)
+  - golang.org/x/sys, golang.org/x/oauth2, golang.org/x/sync, golang.org/x/time (BSD-3-Clause)
+  - github.com/segmentio/asm, github.com/segmentio/encoding (MIT)
+  - github.com/yosida95/uritemplate/v3 (BSD-3-Clause)
 
 Third-Party Data Attribution:
   - Built-in Quran structural metadata tables (114 Surahs, 6,236 Ayahs, 30 Juz,
@@ -41,5 +56,8 @@ Sibling repositories in the Harmony 4-Repo Ecosystem:
       https://github.com/midhatn/harmony-hexagon-v81
   - Harmony: Offline Private AI Android Client (Apache-2.0):
       https://github.com/midhatn/harmony-android
-  - Quantized Model Hub & Manifests (Apache-2.0 / MIT / AudarAI Open License v1.0):
+  - Official v4 Quantized Model Hub & Manifests (Apache-2.0 / MIT / BSD-2-Clause /
+    CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0):
+      https://huggingface.co/MidhatN/Harmony-v4
+  - Legacy v3 Quantized Model Hub (Apache-2.0 / MIT / AudarAI Open License v1.0):
       https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81

@@ -140,8 +140,8 @@ func (a *MDNSAdvertiser) serveLoop(ctx context.Context, announcePkt []byte) {
 					_ = sendMDNSMulticast(announcePkt)
 					lastMulticast = now
 				}
-				// Rate-limit legacy unicast replies per LAN source IP (1s interval) and reject non-LAN sources.
-				if src != nil && src.Port != 5353 && IsPrivateOrTailnetIP(src.IP) {
+				// Rate-limit legacy unicast replies per LAN source IP (1s interval) and reject non-LAN / carrier CGNAT sources.
+				if src != nil && src.Port != 5353 && IsPrivateLANIP(src.IP) {
 					key := src.IP.String()
 					if now.Sub(lastUnicast[key]) >= time.Second {
 						if len(lastUnicast) > 256 {

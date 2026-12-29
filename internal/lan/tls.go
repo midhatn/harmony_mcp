@@ -29,8 +29,9 @@ var (
 	_, cidrLinkLoc, _ = net.ParseCIDR("169.254.0.0/16")
 )
 
-// IsPrivateOrTailnetIP reports whether ip is loopback, RFC1918 private, Tailscale CGNAT (100.64/10), or IPv6 ULA.
-func IsPrivateOrTailnetIP(ip net.IP) bool {
+// IsPrivateLANIP reports whether ip is loopback, RFC1918 private LAN, or IPv6 ULA.
+// It intentionally excludes carrier CGNAT (100.64.0.0/10); use IsTailnetIP when Tailscale is enabled.
+func IsPrivateLANIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
@@ -38,9 +39,14 @@ func IsPrivateOrTailnetIP(ip net.IP) bool {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {
-		return cidr10.Contains(v4) || cidr172.Contains(v4) || cidr192.Contains(v4) || cidrCGNAT.Contains(v4)
+		return cidr10.Contains(v4) || cidr172.Contains(v4) || cidr192.Contains(v4)
 	}
 	return cidrULA.Contains(ip)
+}
+
+// IsPrivateOrTailnetIP reports whether ip is loopback, RFC1918 private, Tailscale CGNAT (100.64/10), or IPv6 ULA.
+func IsPrivateOrTailnetIP(ip net.IP) bool {
+	return IsPrivateLANIP(ip) || IsTailnetIP(ip)
 }
 
 // IsTailnetIP reports whether ip is in the Tailscale CGNAT range (100.64.0.0/10).
@@ -71,7 +77,7 @@ func IsAllowedHost(host, publicHost string, allowLAN, allowTailnet bool) bool {
 		return false
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		if allowLAN && IsPrivateOrTailnetIP(ip) {
+		if allowLAN && IsPrivateLANIP(ip) {
 			return true
 		}
 		if allowTailnet && IsTailnetIP(ip) {
@@ -85,7 +91,7 @@ func IsAllowedHost(host, publicHost string, allowLAN, allowTailnet bool) bool {
 	if allowLAN && strings.HasSuffix(h, ".local") {
 		return true
 	}
-	if (allowLAN || allowTailnet) && strings.HasSuffix(h, ".ts.net") {
+	if allowTailnet && strings.HasSuffix(h, ".ts.net") {
 		return true
 	}
 	return false
@@ -116,7 +122,8 @@ func isValidDNSName(name string) bool {
 	return true
 }
 
-// PrivateLANIPs returns all active non-loopback RFC1918 and Tailscale CGNAT IPv4 addresses.
+// PrivateLANIPs returns all active non-loopback RFC1918 LAN IPv4 addresses
+// (excluding carrier CGNAT 100.64.0.0/10 so ISP CGNAT interfaces are not embedded in LAN TLS SANs or mDNS).
 func PrivateLANIPs() []net.IP {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -141,7 +148,7 @@ func PrivateLANIPs() []net.IP {
 			if v4 == nil || v4.IsLoopback() || cidrLinkLoc.Contains(v4) {
 				continue
 			}
-			if !IsPrivateOrTailnetIP(v4) {
+			if !IsPrivateLANIP(v4) {
 				continue
 			}
 			s := v4.String()
