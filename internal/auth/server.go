@@ -29,10 +29,14 @@ import (
 )
 
 const (
-	DefaultScope    = "pc:control"
-	maxPendingAuths = 64
-	maxDCRClients   = 128
-	dcrRatePerMin   = 20
+	DefaultScope       = "pc:control"
+	maxPendingAuths    = 64
+	maxDCRClients      = 128
+	maxPairedClients   = 128
+	dcrRatePerMin      = 20
+	pairRatePerMin     = 20
+	tokenOpsRatePerMin = 120
+	maxOAuthFormBytes  = 64 * 1024
 )
 
 type pendingAuth struct {
@@ -87,6 +91,10 @@ type Server struct {
 	pairLockedUntil time.Time
 	dcrTokens       float64
 	dcrLastRef      time.Time
+	pairTokens      float64
+	pairLastRef     time.Time
+	tokenTokens     float64
+	tokenLastRef    time.Time
 	customCIMDHTTP  bool
 }
 
@@ -121,6 +129,7 @@ func NewServer(opts Options) (*Server, error) {
 		httpClient = newSafeCIMDHTTPClient()
 	}
 
+	now := time.Now()
 	s := &Server{
 		cfg:            opts.Config,
 		policyProfile:  opts.PolicyProfile,
@@ -134,7 +143,11 @@ func NewServer(opts Options) (*Server, error) {
 		pending:        make(map[string]*pendingAuth),
 		codes:          make(map[string]*authCode),
 		dcrTokens:      dcrRatePerMin,
-		dcrLastRef:     time.Now(),
+		dcrLastRef:     now,
+		pairTokens:     pairRatePerMin,
+		pairLastRef:    now,
+		tokenTokens:    tokenOpsRatePerMin,
+		tokenLastRef:   now,
 		customCIMDHTTP: customHTTP,
 	}
 
@@ -535,6 +548,9 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBytes)
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -668,12 +684,12 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.allowDCRRate() {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
+	if !s.allowPairRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many pairing attempts; retry shortly")
 		return
 	}
-	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
+	if s.store.CountClientsBySource("pair") >= maxPairedClients {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum paired clients reached")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -764,17 +780,16 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.allowDCRRate() {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
-		return
-	}
-	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
+	if !s.allowTokenOpsRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many token requests; retry shortly")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBytes)
+	}
 	params, err := parseTokenParams(r)
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -953,13 +968,12 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.allowDCRRate() {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registrations; retry shortly")
+	if !s.allowTokenOpsRate() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many revocation requests; retry shortly")
 		return
 	}
-	if s.store.CountClientsBySource("dcr") >= maxDCRClients {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "maximum dynamic client registrations reached")
-		return
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBytes)
 	}
 	params, err := parseTokenParams(r)
 	if err == nil {
@@ -1046,10 +1060,18 @@ var (
 	_, cimdZeroNet, _     = net.ParseCIDR("0.0.0.0/8")
 	_, cimdBenchNet, _    = net.ParseCIDR("198.18.0.0/15")
 	_, cimdIETFProto, _   = net.ParseCIDR("192.0.0.0/24")
+	_, cimdTestNet1, _    = net.ParseCIDR("192.0.2.0/24")
+	_, cimdTestNet2, _    = net.ParseCIDR("198.51.100.0/24")
+	_, cimdTestNet3, _    = net.ParseCIDR("203.0.113.0/24")
+	_, cimdClassE, _      = net.ParseCIDR("240.0.0.0/4")
 	_, cimdIPv6Discard, _ = net.ParseCIDR("100::/64")
 	_, cimdNAT64WK, _     = net.ParseCIDR("64:ff9b::/96")
 	_, cimdNAT64Local, _  = net.ParseCIDR("64:ff9b:1::/48")
 	_, cimdIPv6Doc, _     = net.ParseCIDR("2001:db8::/32")
+	_, cimd6to4, _        = net.ParseCIDR("2002::/16")
+	_, cimdTeredo, _      = net.ParseCIDR("2001:0::/32")
+	_, cimdIPv4Compat, _  = net.ParseCIDR("::/96")
+	_, cimdSIITTrans, _   = net.ParseCIDR("::ffff:0:0:0/96")
 )
 
 func isPublicSafeIP(ip net.IP) bool {
@@ -1069,11 +1091,25 @@ func isPublicSafeIP(ip net.IP) bool {
 		return false
 	}
 	if ip.To4() != nil {
-		if cimdCGNAT.Contains(ip) || cimdZeroNet.Contains(ip) || cimdBenchNet.Contains(ip) || cimdIETFProto.Contains(ip) {
+		if cimdCGNAT.Contains(ip) ||
+			cimdZeroNet.Contains(ip) ||
+			cimdBenchNet.Contains(ip) ||
+			cimdIETFProto.Contains(ip) ||
+			cimdTestNet1.Contains(ip) ||
+			cimdTestNet2.Contains(ip) ||
+			cimdTestNet3.Contains(ip) ||
+			cimdClassE.Contains(ip) {
 			return false
 		}
 	} else {
-		if cimdIPv6Discard.Contains(ip) || cimdNAT64WK.Contains(ip) || cimdNAT64Local.Contains(ip) || cimdIPv6Doc.Contains(ip) {
+		if cimdIPv6Discard.Contains(ip) ||
+			cimdNAT64WK.Contains(ip) ||
+			cimdNAT64Local.Contains(ip) ||
+			cimdIPv6Doc.Contains(ip) ||
+			cimd6to4.Contains(ip) ||
+			cimdTeredo.Contains(ip) ||
+			cimdIPv4Compat.Contains(ip) ||
+			cimdSIITTrans.Contains(ip) {
 			return false
 		}
 	}
@@ -1083,7 +1119,8 @@ func isPublicSafeIP(ip net.IP) bool {
 func validateCIMDHost(host string) error {
 	h := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
-		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".home.arpa") || strings.HasSuffix(h, ".ts.net") {
 		return errors.New("disallowed host")
 	}
 	if ip := net.ParseIP(h); ip != nil {
@@ -1147,21 +1184,37 @@ func newSafeCIMDHTTPClient() *http.Client {
 	}
 }
 
+func allowRateBucketLocked(tokens *float64, lastRef *time.Time, ratePerMin float64) bool {
+	now := time.Now()
+	elapsed := now.Sub(*lastRef).Seconds()
+	*lastRef = now
+	*tokens += elapsed * (ratePerMin / 60.0)
+	if *tokens > ratePerMin {
+		*tokens = ratePerMin
+	}
+	if *tokens < 1.0 {
+		return false
+	}
+	*tokens -= 1.0
+	return true
+}
+
 func (s *Server) allowDCRRate() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	elapsed := now.Sub(s.dcrLastRef).Seconds()
-	s.dcrLastRef = now
-	s.dcrTokens += elapsed * (float64(dcrRatePerMin) / 60.0)
-	if s.dcrTokens > dcrRatePerMin {
-		s.dcrTokens = dcrRatePerMin
-	}
-	if s.dcrTokens < 1.0 {
-		return false
-	}
-	s.dcrTokens -= 1.0
-	return true
+	return allowRateBucketLocked(&s.dcrTokens, &s.dcrLastRef, dcrRatePerMin)
+}
+
+func (s *Server) allowPairRate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return allowRateBucketLocked(&s.pairTokens, &s.pairLastRef, pairRatePerMin)
+}
+
+func (s *Server) allowTokenOpsRate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return allowRateBucketLocked(&s.tokenTokens, &s.tokenLastRef, tokenOpsRatePerMin)
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -1237,10 +1290,14 @@ func (s *Server) renderConsentPage(w http.ResponseWriter, pa *pendingAuth, errMs
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	// Note: intentionally omit form-action 'self' because Chromium enforces form-action
 	// across HTTP 302 redirects, which would block the OAuth callback to external clients.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 	_ = consentTmpl.Execute(w, data)
 }
 

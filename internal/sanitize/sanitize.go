@@ -1,15 +1,104 @@
 // SPDX-License-Identifier: MIT
 
 // Package sanitize strips invisible Unicode format (Cf), control (Cc),
-// bidirectional override, zero-width spoofing, and Unicode Tag characters
-// from untrusted host desktop strings (window titles, UIA names, clipboard text)
-// before returning them to mobile clients and language models.
+// bidirectional override, zero-width spoofing, and Unicode Tag characters, and
+// defuses ChatML / tool-call role breakout delimiters in untrusted host desktop
+// strings (window titles, UIA names, clipboard text) before returning them to
+// mobile clients and language models.
 package sanitize
 
 import (
 	"strings"
 	"unicode"
 )
+
+// promptControlTokens lists model role and tool-call boundary markers that untrusted
+// desktop metadata (window titles, UIA labels, clipboard) must not smuggle verbatim
+// into downstream LLM prompt contexts.
+var promptControlTokens = []string{
+	"<|im_start|>",
+	"<|im_end|>",
+	"<|endoftext|>",
+	"<|system|>",
+	"<|user|>",
+	"<|assistant|>",
+	"<|tool_call|>",
+	"<|/tool_call|>",
+	"<|tool_response|>",
+	"<|/tool_response|>",
+	"<tool_call>",
+	"</tool_call>",
+	"<tool_response>",
+	"</tool_response>",
+}
+
+func hasASCIIPrefixFold(s, token string) bool {
+	if len(s) < len(token) {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != token[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// DefusePromptTokens neutralizes ChatML and tool-call role-breakout delimiters
+// (e.g. <|im_start|>, <|im_end|>, <|tool_call|>, <tool_call>, </tool_response>)
+// case-insensitively by inserting a space after '<' so model tokenizers cannot
+// emit special control tokens while preserving human readability.
+func DefusePromptTokens(s string) string {
+	if s == "" || !strings.ContainsRune(s, '<') {
+		return s
+	}
+	firstMatch := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		for _, tok := range promptControlTokens {
+			if hasASCIIPrefixFold(s[i:], tok) {
+				firstMatch = i
+				break
+			}
+		}
+		if firstMatch >= 0 {
+			break
+		}
+	}
+	if firstMatch < 0 {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteString(s[:firstMatch])
+	for i := firstMatch; i < len(s); {
+		if s[i] == '<' {
+			matchedLen := 0
+			for _, tok := range promptControlTokens {
+				if hasASCIIPrefixFold(s[i:], tok) {
+					matchedLen = len(tok)
+					break
+				}
+			}
+			if matchedLen > 0 {
+				b.WriteString("< ")
+				b.WriteString(s[i+1 : i+matchedLen])
+				i += matchedLen
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
 
 func isJoiner(r rune) bool {
 	return r == 0x200C || r == 0x200D
@@ -78,7 +167,7 @@ func Text(s string) string {
 		}
 	}
 	if !dirty {
-		return s
+		return DefusePromptTokens(s)
 	}
 
 	var b strings.Builder
@@ -102,13 +191,13 @@ func Text(s string) string {
 		prevJoiner = false
 		b.WriteRune(r)
 	}
-	return b.String()
+	return DefusePromptTokens(b.String())
 }
 
 // Label strips invisible Unicode Cf/bidi/tag/smuggling characters and Cc control characters
 // from single-line labels (window titles, UIA element names, automation IDs, process names),
-// converting \r, \n, and \t into spaces while preserving single ZWNJ/ZWJ joiners and U+06DD
-// (۝ ARABIC END OF AYAH).
+// converting \r, \n, and \t into spaces, and defuses ChatML/tool-call prompt breakout tokens
+// while preserving single ZWNJ/ZWJ joiners and U+06DD (۝ ARABIC END OF AYAH).
 func Label(s string) string {
 	if s == "" {
 		return s
@@ -131,7 +220,7 @@ func Label(s string) string {
 		}
 	}
 	if !dirty {
-		return s
+		return DefusePromptTokens(s)
 	}
 
 	var b strings.Builder
@@ -159,5 +248,5 @@ func Label(s string) string {
 		prevJoiner = false
 		b.WriteRune(r)
 	}
-	return b.String()
+	return DefusePromptTokens(b.String())
 }

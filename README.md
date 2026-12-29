@@ -30,7 +30,7 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
    - **Direct Wi-Fi LAN HTTPS with TOFU Pinning:** `--lan` or `--tls` (env: `HARMONY_MCP_TLS=1`) generates a persistent ECDSA P-256 self-signed TLS certificate (`lan_tls.{crt,key}`), or an in-memory ephemeral certificate with `--tls-ephemeral`. Both the base64url fingerprint (`fp`) and lowercase 64-hex SHA-256 digest (`cert_sha256`) are embedded in **`_mcp._tcp.local.`** mDNS TXT records and the 1-scan **terminal QR code + `/ui` SVG QR** (`harmony-mcp://pair?url=...&pin=...&fp=...&cert_sha256=<hex>&handle=pc`) for Android TOFU verification.
    - **Private Tailnet HTTPS:** `--tunnel tailscale-serve` exposes `https://<host>.<tailnet>.ts.net/mcp` strictly inside your WireGuard tailnet with zero public internet Funnel exposure.
    - **One-Tap Direct Pairing (`POST /oauth/pair`):** Exchanges a single-use 6-digit Pairing PIN directly for OAuth 2.1 access & rotating refresh tokens (no mobile browser redirect required), while keeping full RFC 9728 / 8414 / 7591 / 8707 / 9207 / PKCE S256 OAuth 2.1 for cloud MCP clients.
-   - **Fail-Closed Host Allowlist:** Loopback-only (`127.0.0.1`, `localhost`, `::1`) by default; permits RFC 1918 LAN IPs, Tailscale CGNAT (`100.64/10`), `*.local`, and `*.ts.net` only when `--lan`, `--tls`, or `--tunnel tailscale-serve` is explicitly enabled.
+   - **Fail-Closed Host Allowlist:** Loopback-only (`127.0.0.1`, `localhost`, `::1`) by default; `--lan` / `--tls` permits RFC 1918 LAN IPs, IPv6 ULA, and `*.local` (excluding carrier CGNAT `100.64/10`), while Tailscale CGNAT (`100.64/10`) and `*.ts.net` are enabled only when Tailscale is active or `--tunnel tailscale-serve` is configured.
 
 2. **Mobile-VLM Screen Perception (`Q4V1` 64–128 Visual Tokens, Pure-Go VP8L WebP & `Waraqa` OCR):**
    - **Pure-Go RFC 9649 VP8L Lossless WebP (`format=webp|png|jpeg`):** `screen_capture` supports zero-CGo lossless WebP encoding (`internal/imgenc`, with automatic PNG fallback), PNG, and JPEG (default `jpeg` on direct `screen_capture`; default `webp` in the guided `inspect_screen` prompt).
@@ -54,21 +54,21 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
 5. **Embedded Universal `stdio` MCP Hub & Bidirectional Control Sync:**
    - Configure arbitrary local `stdio` MCP servers (Git, Playwright, Chrome DevTools, Obsidian, Blender, SQLite, etc.) via `hub.servers` / `hub_servers` in `config.yaml` or standard `mcpServers` JSON via `--hub-config`.
    - Dual exposure: per-server HTTP routes **`/mcp/s/{name}`** AND a compact **3-tool meta-router** (`hub_list_servers`, `hub_search_tools`, `hub_call` — ~250 prompt tokens total) on `/mcp`, with lazy spawn, idle reaping, policy profiles, and `audit.jsonl`.
-   - Bearer-authenticated **`GET /api/v1/events` SSE** and **`POST /api/v1/control`** (`cancel_all`, `pause`, `resume`), plus dynamic authenticated `client_name` branding on the screen overlay pill (`Harmony · ...`).
+   - Bearer-authenticated **`GET /api/v1/events` SSE** and **`POST /api/v1/control`** (`cancel_all`, `pause`; remote `resume` is intentionally blocked `403` to protect the host kill-switch), plus dynamic authenticated `client_name` branding on the screen overlay pill (`Harmony · ...`).
 
 ---
 
-## Prebuilt Releases (`v1.1.0`)
+## Prebuilt Releases (`v1.2.0`)
 
-Download prebuilt zero-CGo binaries and `checksums.txt` from [**GitHub Releases (`v1.1.0`)**](https://github.com/midhatn/harmony_mcp/releases/latest):
+Download prebuilt zero-CGo binaries and `checksums.txt` from [**GitHub Releases (`v1.2.0`)**](https://github.com/midhatn/harmony_mcp/releases/latest):
 
 | Platform | Archive |
 | --- | --- |
-| Windows (`amd64`) | `harmony-mcp_1.1.0_windows_amd64.zip` |
-| Linux (`amd64`) | `harmony-mcp_1.1.0_linux_amd64.tar.gz` |
-| Linux (`arm64`) | `harmony-mcp_1.1.0_linux_arm64.tar.gz` |
-| macOS Intel (`darwin/amd64`) | `harmony-mcp_1.1.0_darwin_amd64.tar.gz` |
-| macOS Apple Silicon (`darwin/arm64`) | `harmony-mcp_1.1.0_darwin_arm64.tar.gz` |
+| Windows (`amd64`) | `harmony-mcp_1.2.0_windows_amd64.zip` |
+| Linux (`amd64`) | `harmony-mcp_1.2.0_linux_amd64.tar.gz` |
+| Linux (`arm64`) | `harmony-mcp_1.2.0_linux_arm64.tar.gz` |
+| macOS Intel (`darwin/amd64`) | `harmony-mcp_1.2.0_darwin_amd64.tar.gz` |
+| macOS Apple Silicon (`darwin/arm64`) | `harmony-mcp_1.2.0_darwin_arm64.tar.gz` |
 
 Verify downloaded archives against `checksums.txt`:
 
@@ -78,8 +78,8 @@ sha256sum -c --ignore-missing checksums.txt
 
 ```powershell
 # PowerShell verification against checksums.txt
-$expected = (Select-String -Path checksums.txt -Pattern 'harmony-mcp_1.1.0_windows_amd64.zip').Line.Split()[0]
-(Get-FileHash .\harmony-mcp_1.1.0_windows_amd64.zip -Algorithm SHA256).Hash.ToLower() -eq $expected.ToLower()
+$expected = (Select-String -Path checksums.txt -Pattern 'harmony-mcp_1.2.0_windows_amd64.zip').Line.Split()[0]
+(Get-FileHash .\harmony-mcp_1.2.0_windows_amd64.zip -Algorithm SHA256).Hash.ToLower() -eq $expected.ToLower()
 ```
 
 ---
@@ -94,7 +94,7 @@ Requires Go 1.27+ (`CGO_ENABLED=0`, zero CGo):
 git clone https://github.com/midhatn/harmony_mcp.git
 cd harmony_mcp
 $env:CGO_ENABLED = "0"
-go build -trimpath -ldflags="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.1.0" -o bin\harmony-mcp.exe .\cmd\harmony-mcp
+go build -trimpath -ldflags="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.2.1" -o bin\harmony-mcp.exe .\cmd\harmony-mcp
 ```
 
 Linux / macOS (native or cross-compiled across all 5 release targets):
@@ -102,7 +102,7 @@ Linux / macOS (native or cross-compiled across all 5 release targets):
 ```bash
 git clone https://github.com/midhatn/harmony_mcp.git
 cd harmony_mcp
-LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.1.0"
+LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.2.1"
 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o bin/harmony-mcp ./cmd/harmony-mcp
 
 # Optional 5-target cross-compile matrix:
@@ -183,7 +183,7 @@ harmony-mcp version  Print version and build platform
 | Office Documents | `office_inspect`, `office_read`, `office_create`, `office_edit` | Pure-Go OOXML (`.docx`, `.xlsx`, `.pptx`), Arabic UTF-8/RTL, atomic writes, zip-bomb/zip-slip/XXE/sandbox hardening |
 | MCP `2026-07-28` Primitives | Resources: `harmony://system/info`, `harmony://clipboard`, `harmony://windows` *(+ legacy `host://*`)* · Prompts: `inspect_screen`, `summarize_workspace` · Tasks: `tasks/get`, `tasks/cancel`, `tasks/list` | `internal/sanitize` strips `Cf`/`Cc`/bidi/Unicode Tag spoofing characters on clipboard & UI/window metadata |
 | Embedded MCP Hub | `hub_list_servers`, `hub_search_tools`, `hub_call` + `/mcp/s/{name}` | Lazy spawn, idle reaping, policy + `audit.jsonl`, compact ~250-token meta-router |
-| System & Control | `system_info`, `clipboard_*`, `notify`, `media_control`, `system_power` + `POST /oauth/pair`, `GET /api/v1/events`, `POST /api/v1/control` | Single-use QR PIN + `cert_sha256` TOFU pairing, live SSE tray sync, remote `cancel_all` / `pause` / `resume` |
+| System & Control | `system_info`, `clipboard_*`, `notify`, `media_control`, `system_power` + `POST /oauth/pair`, `GET /api/v1/events`, `POST /api/v1/control` | Single-use QR PIN + `cert_sha256` TOFU pairing, live SSE tray sync, remote `cancel_all` / `pause` (host-only resume) |
 
 ## Documentation, Security & Attribution
 

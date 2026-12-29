@@ -194,3 +194,46 @@ func TestMCPMalformedJSONRPCAndOversizedBodyRejected(t *testing.T) {
 		t.Fatalf("expected 413 Request Entity Too Large for >16 MiB POST, got %d", resp.StatusCode)
 	}
 }
+
+func TestDashboardAndSVGSecurityHeaders(t *testing.T) {
+	ts, _, _ := setupHardeningHTTPServer(t)
+
+	// 1. /ui serves strict nonce-based CSP with zero inline onclick/oninput handlers.
+	uiResp, err := http.Get(ts.URL + "/ui")
+	if err != nil {
+		t.Fatalf("GET /ui: %v", err)
+	}
+	var uiBuf bytes.Buffer
+	_, _ = uiBuf.ReadFrom(uiResp.Body)
+	uiResp.Body.Close()
+	uiHTML := uiBuf.String()
+
+	csp := uiResp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'nonce-") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("expected strict nonce-based CSP on /ui, got %q", csp)
+	}
+	if uiResp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		uiResp.Header.Get("Referrer-Policy") != "no-referrer" ||
+		uiResp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing security headers on /ui: %+v", uiResp.Header)
+	}
+	if strings.Contains(uiHTML, "onclick=") || strings.Contains(uiHTML, "oninput=") {
+		t.Fatalf("/ui HTML still contains inline event handlers")
+	}
+	if strings.Contains(uiHTML, "__HARMONY_CSP_NONCE__") || !strings.Contains(uiHTML, `<script nonce="`) {
+		t.Fatalf("/ui HTML missing rendered CSP script nonce")
+	}
+
+	// 2. /api/qr.svg and /icon.svg serve sandboxed CSP and nosniff.
+	for _, ep := range []string{"/api/qr.svg", "/icon.svg"} {
+		resp, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s: %v", ep, err)
+		}
+		resp.Body.Close()
+		if resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+			!strings.Contains(resp.Header.Get("Content-Security-Policy"), "sandbox") {
+			t.Fatalf("%s missing sandbox CSP or nosniff: %+v", ep, resp.Header)
+		}
+	}
+}

@@ -31,16 +31,31 @@ func TestIsAllowedHostFailClosedAndLAN(t *testing.T) {
 		t.Fatalf("expected explicit public host allowed")
 	}
 
-	// --lan allows RFC1918, CGNAT 100.64/10, .local, and .ts.net, while still rejecting public hosts.
-	for _, host := range []string{"192.168.1.42", "10.20.30.40", "172.16.0.9", "172.31.255.1", "100.100.10.5", "fd12::1", "workstation.local", "pc.tailnet.ts.net"} {
+	// --lan alone allows RFC1918, IPv6 ULA, and .local, while rejecting carrier CGNAT 100.64/10, .ts.net, and public hosts.
+	for _, host := range []string{"192.168.1.42", "10.20.30.40", "172.16.0.9", "172.31.255.1", "fd12::1", "workstation.local"} {
 		if !IsAllowedHost(host, "", true, false) {
-			t.Fatalf("expected %q allowed in LAN mode", host)
+			t.Fatalf("expected %q allowed in LAN-only mode", host)
 		}
 	}
-	for _, bad := range []string{"8.8.8.8", "172.32.0.1", "100.128.0.1", "evil.com", "evil.ts.net.attacker.com", "bad..local"} {
+	for _, bad := range []string{"100.64.1.2", "100.100.10.5", "pc.tailnet.ts.net", "8.8.8.8", "172.32.0.1", "100.128.0.1", "evil.com", "evil.ts.net.attacker.com", "bad..local"} {
 		if IsAllowedHost(bad, "", true, false) {
-			t.Fatalf("expected %q REJECTED in LAN mode", bad)
+			t.Fatalf("expected %q REJECTED in LAN-only mode", bad)
 		}
+	}
+
+	// Combined LAN + Tailnet mode permits both RFC1918/.local and 100.64/10 + *.ts.net.
+	for _, host := range []string{"192.168.1.42", "100.100.10.5", "workstation.local", "pc.tailnet.ts.net"} {
+		if !IsAllowedHost(host, "", true, true) {
+			t.Fatalf("expected %q allowed in combined LAN+tailnet mode", host)
+		}
+	}
+
+	// IsPrivateLANIP must exclude carrier CGNAT 100.64.0.0/10.
+	if IsPrivateLANIP(net.ParseIP("100.64.1.2")) {
+		t.Fatalf("expected IsPrivateLANIP to reject CGNAT 100.64.1.2")
+	}
+	if !IsPrivateLANIP(net.ParseIP("192.168.1.42")) || !IsPrivateLANIP(net.ParseIP("fd12::1")) {
+		t.Fatalf("expected IsPrivateLANIP to accept RFC1918 and IPv6 ULA")
 	}
 
 	// --tunnel tailscale-serve allows *.ts.net and 100.64/10, while still rejecting LAN RFC1918 and public hosts.

@@ -356,7 +356,7 @@ func cmdStart(args []string) error {
 	}
 
 	allowLAN := cfg.Server.LAN || cfg.Server.TLS
-	allowTailnet := cfg.Tunnel.Provider == "tailscale-serve" || cfg.Tunnel.Provider == "tailscale" || allowLAN
+	allowTailnet := cfg.Tunnel.Provider == "tailscale-serve" || cfg.Tunnel.Provider == "tailscale" || tailscaleURL != ""
 
 	httpOpts := server.HTTPOptions{
 		AllowLAN:        allowLAN,
@@ -457,6 +457,8 @@ func cmdStart(args []string) error {
 	httpSrv := &http.Server{
 		Handler:           server.NewHTTPHandlerWithOptions(mcpSrv, authSrv, pol, httpOpts),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	errCh := make(chan error, 2)

@@ -33,7 +33,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "1.1.0-dev"
+var Version = "1.2.1-dev"
 
 // HTTPOptions configures LAN/Tailnet host allowlisting, QR pairing metadata, Control SSE, and embedded Hub routes.
 type HTTPOptions struct {
@@ -134,9 +134,14 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 	}
 	authSrv.RegisterRoutesWithMiddleware(mux, hostGuard)
 
-	// Per-router random CSRF token for local loopback /ui admin POST routes.
+	// Per-router random CSRF token and CSP script nonce for local loopback /ui admin routes.
 	csrfToken := generateDashboardCSRFToken()
-	renderedDashboardHTML := strings.Replace(localDashboardHTML, "__HARMONY_CSRF_TOKEN__", csrfToken, 1)
+	cspNonce := generateDashboardCSRFToken()[:32]
+	dashboardCSP := fmt.Sprintf("default-src 'self'; script-src 'nonce-%s'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", cspNonce)
+	renderedDashboardHTML := strings.NewReplacer(
+		"__HARMONY_CSRF_TOKEN__", csrfToken,
+		"__HARMONY_CSP_NONCE__", cspNonce,
+	).Replace(localDashboardHTML)
 
 	// 2. Streamable HTTP MCP endpoint protected by OAuth 2.1 Bearer verification + strict Host allowlist.
 	streamOpts := &mcp.StreamableHTTPOptions{
@@ -243,7 +248,11 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 	mux.Handle("/ui", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", dashboardCSP)
 		_, _ = w.Write([]byte(renderedDashboardHTML))
 	})))
 
@@ -256,6 +265,10 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		}
 		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		_, _ = w.Write([]byte(svg))
 	})))
 
@@ -354,6 +367,10 @@ func NewHTTPHandlerWithOptions(mcpSrv *mcp.Server, authSrv *auth.Server, pol *po
 		}
 		if strings.Contains(r.Header.Get("Accept"), "text/html") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; frame-ancestors 'none'")
 			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Harmony MCP</title><link rel="icon" type="image/png" href="/icon.png"><link rel="icon" type="image/svg+xml" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.png"></head><body>Harmony MCP (%s)</body></html>`, Version)
 			return
 		}
@@ -745,9 +762,9 @@ const localDashboardHTML = `<!doctype html>
       <span id="status" class="status">running</span>
     </div>
     <div class="actions">
-      <button id="pauseBtn" onclick="togglePause()">pause</button>
-      <button class="danger" onclick="cancelAll()">stop jobs</button>
-      <button class="danger" onclick="revokeAll()">revoke</button>
+      <button id="pauseBtn" type="button">pause</button>
+      <button id="cancelBtn" class="danger" type="button">stop jobs</button>
+      <button id="revokeBtn" class="danger" type="button">revoke</button>
     </div>
   </header>
 
@@ -758,11 +775,11 @@ const localDashboardHTML = `<!doctype html>
     </div>
     <dl>
       <dt>endpoint</dt>
-      <dd><span id="mcpUrl">-</span><button class="copy" id="cUrl" onclick="copyEl('mcpUrl','cUrl')">copy</button></dd>
+      <dd><span id="mcpUrl">-</span><button class="copy" id="cUrl" type="button">copy</button></dd>
       <dt>pairing pin</dt>
-      <dd><span id="pin">-</span><button class="copy" id="cPin" onclick="copyEl('pin','cPin')">copy</button></dd>
+      <dd><span id="pin">-</span><button class="copy" id="cPin" type="button">copy</button></dd>
       <dt>pair uri</dt>
-      <dd><span id="pairUri">-</span><button class="copy" id="cUri" onclick="copyEl('pairUri','cUri')">copy</button></dd>
+      <dd><span id="pairUri">-</span><button class="copy" id="cUri" type="button">copy</button></dd>
       <dt>tls fp</dt>
       <dd id="fp">-</dd>
       <dt>hub servers</dt>
@@ -774,7 +791,7 @@ const localDashboardHTML = `<!doctype html>
 
   <div class="log-bar">
     <span id="logLabel">activity (0)</span>
-    <input id="q" type="search" placeholder="filter..." oninput="renderAudit()">
+    <input id="q" type="search" placeholder="filter...">
   </div>
   <table>
     <tbody id="auditBody">
@@ -782,7 +799,7 @@ const localDashboardHTML = `<!doctype html>
     </tbody>
   </table>
 </main>
-<script>
+<script nonce="__HARMONY_CSP_NONCE__">
 let paused = false;
 let rows = [];
 let lastPairUri = '';
@@ -870,6 +887,13 @@ async function revokeAll() {
   await fetch('/api/revoke', { method: 'POST', headers: {'X-Harmony-Dashboard-Token': csrfToken} });
   refresh();
 }
+document.getElementById('pauseBtn').addEventListener('click', togglePause);
+document.getElementById('cancelBtn').addEventListener('click', cancelAll);
+document.getElementById('revokeBtn').addEventListener('click', revokeAll);
+document.getElementById('cUrl').addEventListener('click', () => copyEl('mcpUrl', 'cUrl'));
+document.getElementById('cPin').addEventListener('click', () => copyEl('pin', 'cPin'));
+document.getElementById('cUri').addEventListener('click', () => copyEl('pairUri', 'cUri'));
+document.getElementById('q').addEventListener('input', renderAudit);
 refresh();
 setInterval(refresh, 2000);
 </script>
