@@ -13,16 +13,16 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
 
 </div>
 
-`harmony-mcp` (`v1.2.0+`) is a single pure-Go (`CGO_ENABLED=0`) binary derived from MIT-licensed [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-pc-mcp) (see [NOTICE](NOTICE)). No Python, no Node.js, no Docker, and no third-party cloud relay required.
+`harmony-mcp` (`v1.2.1`) is a single pure-Go (`CGO_ENABLED=0`) binary derived from MIT-licensed [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-pc-mcp) (see [NOTICE](NOTICE)). No Python, no Node.js, no Docker, and no third-party cloud relay required.
 
 ## Harmony 4-Repo Ecosystem (Source of Truth)
 
 | Repository / Hub | Role | Release | License |
 | --- | --- | :---: | --- |
-| [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) | Bare-metal Hexagon `v81`/`v79`/`v85` DSP & ARM64 C11 6-pillar runtime (`q4-npu`, Image, OCR, Voice, Audio-Visual Video, Reflex) | [`v4.1.0`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.1.0) | Apache-2.0 |
-| [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) | **Harmony: Offline Private AI** Android app (`@me` client, live on Google Play Closed Testing + GitHub Sideload) | [`v4.1.0`](https://github.com/midhatn/harmony-android/releases/tag/v4.1.0) | Apache-2.0 |
-| [`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4) | 3-Option `.q4*` model hub (`core/`, `voice/`, `image/`), `manifest.json` & `manifests/SHA256SUMS.json` (Hugging Face Hub) | `v4.1.0` | Apache-2.0 / MIT / BSD-2-Clause / CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0 |
-| [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) *(this repo)* | Zero-cloud pure-Go computer-use server & universal `stdio` MCP Hub (`@pc` / `@mac` / `@server`) | [`v1.2.0`](https://github.com/midhatn/harmony_mcp/releases/tag/v1.2.0) | MIT |
+| [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) | Bare-metal Hexagon `v81`/`v79`/`v85` DSP & ARM64 C11 6-pillar runtime (`q4-npu`, Image, OCR, Voice, Audio-Visual Video, Reflex) | [`v4.2.2`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.2) | Apache-2.0 |
+| [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) | **Harmony: Offline Private AI** Android app (`@me` client, live on Google Play Closed Testing + GitHub Sideload) | [`v4.2.2`](https://github.com/midhatn/harmony-android/releases/tag/v4.2.2) | Apache-2.0 |
+| [`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4) | 3-Option `.q4*` model hub (`core/`, `voice/`, `image/`), `manifest.json` & `manifests/SHA256SUMS.json` (Hugging Face Hub) | `v4.1.0` *(used by `v4.2.2`)* | Apache-2.0 / MIT / BSD-2-Clause / CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0 |
+| [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) *(this repo)* | Zero-cloud pure-Go computer-use server & universal `stdio` MCP Hub (`@pc` / `@mac` / `@server`) | [`v1.2.1`](https://github.com/midhatn/harmony_mcp/releases/tag/v1.2.1) | MIT |
 
 ## What makes Harmony MCP different
 
@@ -44,7 +44,7 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
    - **Read-Only Resources:** `harmony://system/info`, `harmony://clipboard`, and `harmony://windows` (plus legacy aliases `host://system/summary`, `host://clipboard/text`, `host://windows/open`).
    - **Guided Prompts:** `inspect_screen` (`goal`, `target_tokens`, `format` default `webp`) and `summarize_workspace` (`path`).
    - **Cancellable Long-Running Tasks:** `tasks/get`, `tasks/cancel`, and `tasks/list` (advertised under `capabilities.experimental.tasks`), paired with live `notifications/progress` streaming and Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) / Unix process groups for full process-tree termination.
-   - **Invisible-Character Sanitizer (`internal/sanitize`):** Strips Unicode `Cf` format controls (bidi overrides, zero-width joiners, Plane-14 Unicode Tag characters `U+E0000..U+E007F`) and `Cc` control characters from clipboard reads, window titles, and UI labels before returning them to an LLM.
+   - **Invisible-Character & Prompt-Breakout Sanitizer (`internal/sanitize`):** Strips Unicode `Cf` format controls (bidi overrides, zero-width joiners, Plane-14 Unicode Tag characters `U+E0000..U+E007F`, preserving `U+06DD` End-of-Ayah) and `Cc` control characters, and defuses ChatML/tool-call breakout delimiters from clipboard reads, window titles, and UI labels before returning them to an LLM.
 
 4. **Cross-Platform Desktop Drivers & `--headless` Mode (`@pc` / `@mac` / `@server`):**
    - **Windows (`@pc`):** Native Win32/UIA GUI automation, DPAPI encrypted token store, Win32 Job Objects, system tray (`--tray`), and glowing click-through screen overlay.
@@ -58,17 +58,17 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
 
 ---
 
-## Prebuilt Releases (`v1.2.0`)
+## Prebuilt Releases (`v1.2.1`)
 
-Download prebuilt zero-CGo binaries and `checksums.txt` from [**GitHub Releases (`v1.2.0`)**](https://github.com/midhatn/harmony_mcp/releases/latest):
+Download prebuilt zero-CGo binaries (each archive bundles `harmony-mcp`, `README.md`, `LICENSE`, `NOTICE`, and `config.example.yaml`) and `checksums.txt` from [**GitHub Releases (`v1.2.1`)**](https://github.com/midhatn/harmony_mcp/releases/latest):
 
 | Platform | Archive |
 | --- | --- |
-| Windows (`amd64`) | `harmony-mcp_1.2.0_windows_amd64.zip` |
-| Linux (`amd64`) | `harmony-mcp_1.2.0_linux_amd64.tar.gz` |
-| Linux (`arm64`) | `harmony-mcp_1.2.0_linux_arm64.tar.gz` |
-| macOS Intel (`darwin/amd64`) | `harmony-mcp_1.2.0_darwin_amd64.tar.gz` |
-| macOS Apple Silicon (`darwin/arm64`) | `harmony-mcp_1.2.0_darwin_arm64.tar.gz` |
+| Windows (`amd64`) | `harmony-mcp_1.2.1_windows_amd64.zip` |
+| Linux (`amd64`) | `harmony-mcp_1.2.1_linux_amd64.tar.gz` |
+| Linux (`arm64`) | `harmony-mcp_1.2.1_linux_arm64.tar.gz` |
+| macOS Intel (`darwin/amd64`) | `harmony-mcp_1.2.1_darwin_amd64.tar.gz` |
+| macOS Apple Silicon (`darwin/arm64`) | `harmony-mcp_1.2.1_darwin_arm64.tar.gz` |
 
 Verify downloaded archives against `checksums.txt`:
 
@@ -78,8 +78,8 @@ sha256sum -c --ignore-missing checksums.txt
 
 ```powershell
 # PowerShell verification against checksums.txt
-$expected = (Select-String -Path checksums.txt -Pattern 'harmony-mcp_1.2.0_windows_amd64.zip').Line.Split()[0]
-(Get-FileHash .\harmony-mcp_1.2.0_windows_amd64.zip -Algorithm SHA256).Hash.ToLower() -eq $expected.ToLower()
+$expected = (Select-String -Path checksums.txt -Pattern 'harmony-mcp_1.2.1_windows_amd64.zip').Line.Split()[0]
+(Get-FileHash .\harmony-mcp_1.2.1_windows_amd64.zip -Algorithm SHA256).Hash.ToLower() -eq $expected.ToLower()
 ```
 
 ---
@@ -181,6 +181,7 @@ harmony-mcp version  Print version and build platform
 | Shell & Processes | `shell_exec`, `shell_session_start`, `shell_session_send`, `shell_session_close`, `process_list`, `process_kill` | Live progress tail, Win32 Job Object / Unix PGID kill-tree, native Linux `/proc` & macOS support |
 | Filesystem | `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage` | Line ranges, native image viewing, Recycle Bin deletes, search progress |
 | Office Documents | `office_inspect`, `office_read`, `office_create`, `office_edit` | Pure-Go OOXML (`.docx`, `.xlsx`, `.pptx`), Arabic UTF-8/RTL, atomic writes, zip-bomb/zip-slip/XXE/sandbox hardening |
+| Quran (Offline) | `quran_grounding_rules`, `quran_lookup_ayah`, `quran_verify_quote`, `quran_search_offline`, `quran_metadata` | 100%-offline zero-corruption Tanzil CC-BY-3.0 metadata & verbatim verification with `U+06DD` carve-out |
 | MCP `2026-07-28` Primitives | Resources: `harmony://system/info`, `harmony://clipboard`, `harmony://windows` *(+ legacy `host://*`)* · Prompts: `inspect_screen`, `summarize_workspace` · Tasks: `tasks/get`, `tasks/cancel`, `tasks/list` | `internal/sanitize` strips `Cf`/`Cc`/bidi/Unicode Tag spoofing characters on clipboard & UI/window metadata |
 | Embedded MCP Hub | `hub_list_servers`, `hub_search_tools`, `hub_call` + `/mcp/s/{name}` | Lazy spawn, idle reaping, policy + `audit.jsonl`, compact ~250-token meta-router |
 | System & Control | `system_info`, `clipboard_*`, `notify`, `media_control`, `system_power` + `POST /oauth/pair`, `GET /api/v1/events`, `POST /api/v1/control` | Single-use QR PIN + `cert_sha256` TOFU pairing, live SSE tray sync, remote `cancel_all` / `pause` (host-only resume) |

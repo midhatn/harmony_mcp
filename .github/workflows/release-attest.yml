@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 name: Release Attestation
 
 on:
@@ -6,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Published GitHub Release tag to verify and attest (e.g. v1.1.0)"
+        description: "Published GitHub Release tag to verify and attest (e.g. v1.2.1)"
         required: true
         type: string
 
@@ -112,14 +113,27 @@ jobs:
             echo "VERIFIED byte-for-byte: ${expected_bin} == ${extracted_bin} (${want})"
           }
 
+          verify_bundle_docs() {
+            local extracted_dir="$1"
+            for doc in README.md LICENSE NOTICE config.example.yaml; do
+              test -s "${extracted_dir}/${doc}" || { echo "Missing required bundle file in archive: ${extracted_dir}/${doc}" >&2; exit 1; }
+              if ! cmp -s "${doc}" "${extracted_dir}/${doc}"; then
+                echo "BUNDLE FILE MISMATCH for ${doc} in ${extracted_dir}" >&2
+                exit 1
+              fi
+            done
+          }
+
           mkdir -p "${VERIFY_DIR}/windows_amd64"
           unzip -q "${DIST_DIR}/harmony-mcp_${VER}_windows_amd64.zip" -d "${VERIFY_DIR}/windows_amd64"
           verify_binary "${BUILD_DIR}/harmony-mcp_windows_amd64.exe" "${VERIFY_DIR}/windows_amd64/harmony-mcp.exe"
+          verify_bundle_docs "${VERIFY_DIR}/windows_amd64"
 
           for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
             mkdir -p "${VERIFY_DIR}/${target}"
             tar -xzf "${DIST_DIR}/harmony-mcp_${VER}_${target}.tar.gz" -C "${VERIFY_DIR}/${target}"
             verify_binary "${BUILD_DIR}/harmony-mcp_${target}" "${VERIFY_DIR}/${target}/harmony-mcp"
+            verify_bundle_docs "${VERIFY_DIR}/${target}"
           done
 
       - name: Attest verified release archives (keyless OIDC)

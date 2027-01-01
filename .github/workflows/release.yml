@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to build, publish assets to, and attest (e.g. v1.2.0)"
+        description: "Git tag to build, publish assets to, and attest (e.g. v1.2.1)"
         required: true
         type: string
 
@@ -62,11 +62,11 @@ jobs:
             GOOS="${os}" GOARCH="${arch}" go vet ./...
             mkdir -p "${STAGE_DIR}/${os}_${arch}"
             GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${STAGE_DIR}/${os}_${arch}/harmony-mcp${ext}" ./cmd/harmony-mcp
-            cp README.md LICENSE "${STAGE_DIR}/${os}_${arch}/"
+            cp README.md LICENSE NOTICE config.example.yaml "${STAGE_DIR}/${os}_${arch}/"
             if [[ "${os}" == "windows" ]]; then
-              (cd "${STAGE_DIR}/${os}_${arch}" && zip -q "${DIST_DIR}/harmony-mcp_${VER}_${os}_${arch}.zip" harmony-mcp.exe README.md LICENSE)
+              (cd "${STAGE_DIR}/${os}_${arch}" && zip -q "${DIST_DIR}/harmony-mcp_${VER}_${os}_${arch}.zip" harmony-mcp.exe README.md LICENSE NOTICE config.example.yaml)
             else
-              tar -czf "${DIST_DIR}/harmony-mcp_${VER}_${os}_${arch}.tar.gz" -C "${STAGE_DIR}/${os}_${arch}" harmony-mcp README.md LICENSE
+              tar -czf "${DIST_DIR}/harmony-mcp_${VER}_${os}_${arch}.tar.gz" -C "${STAGE_DIR}/${os}_${arch}" harmony-mcp README.md LICENSE NOTICE config.example.yaml
             fi
           done
           (cd "${DIST_DIR}" && sha256sum harmony-mcp_${VER}_*.tar.gz harmony-mcp_${VER}_*.zip > checksums.txt && cat checksums.txt)
