@@ -297,6 +297,19 @@ func (s *Store) GetAccessToken(rawToken string) (*TokenRecord, bool) {
 	return &cp, true
 }
 
+func (s *Store) GetRefreshToken(rawToken string) (*TokenRecord, bool) {
+	h := hashSecret(rawToken)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncFromDiskLocked()
+	rec, ok := s.state.RefreshTokens[h]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	return &cp, true
+}
+
 func (s *Store) ConsumeRefreshToken(rawToken string) (*TokenRecord, bool) {
 	h := hashSecret(rawToken)
 	s.mu.Lock()

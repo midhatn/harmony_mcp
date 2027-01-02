@@ -68,7 +68,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`harmony-mcp — Zero-Cloud Computer-Use & Universal MCP Hub for Harmony (@me -> @pc/@mac/@server) & MCP Clients
+	fmt.Print(`harmony-mcp — Zero-Cloud Computer-Use & Universal MCP Hub for Harmony Android (@pc/@mac/@server) & MCP Clients
 
 Usage:
   harmony-mcp <command> [flags]
@@ -209,7 +209,6 @@ func cmdStart(args []string) error {
 	}
 
 	plat := platform.New()
-	defer plat.Close()
 	defer plat.Close()
 	if !cfg.Server.Headless {
 		_ = plat.InitDPI()
@@ -614,7 +613,7 @@ func printBanner(cfg *config.Config, scheme string, port int, authSrv *auth.Serv
 			TailscaleURL: tsURL,
 			Name:         hostName,
 		})
-		fmt.Println("  Scan with Harmony Android (@me) to pair in 1 tap:")
+		fmt.Println("  Scan with Harmony Android to pair in 1 tap:")
 		if qrText, err := lan.RenderTerminalQR(pairURI); err == nil {
 			fmt.Print(qrText)
 		}

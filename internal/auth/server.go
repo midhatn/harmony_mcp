@@ -211,10 +211,41 @@ func (s *Server) Store() *Store {
 	return s.store
 }
 
+// isSafeHostHeader validates that a Host header value is a clean host[:port]
+// without path, query, fragment, userinfo, or control characters.
+func isSafeHostHeader(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse("https://" + host)
+	return err == nil &&
+		u.Host == host &&
+		u.User == nil &&
+		u.Path == "" &&
+		u.RawQuery == "" &&
+		u.Fragment == "" &&
+		u.Hostname() != ""
+}
+
 // BaseURL resolves the canonical external URL for the current request.
-// It uses configured PublicURL when set, otherwise derives scheme/host strictly from
-// r.TLS and r.Host — never trusting spoofable X-Forwarded-Proto or X-Forwarded-Host headers.
+// Direct TLS connections (e.g., LAN HTTPS when running --lan alongside --tunnel)
+// derive https://<r.Host> from the validated Host header so LAN clients discover
+// direct LAN OAuth endpoints instead of being redirected to a tunnel PublicURL.
+// Plain-HTTP tunnel/loopback connections use configured PublicURL when set, and
+// otherwise derive scheme/host strictly from r.TLS and r.Host — never trusting
+// spoofable X-Forwarded-Proto or X-Forwarded-Host headers.
 func (s *Server) BaseURL(r *http.Request) string {
+	if r != nil && r.TLS != nil {
+		if host := strings.TrimSpace(r.Host); isSafeHostHeader(host) {
+			return "https://" + host
+		}
+	}
 	if u := s.PublicURL(); u != "" {
 		return u
 	}
@@ -224,7 +255,9 @@ func (s *Server) BaseURL(r *http.Request) string {
 	}
 	host := ""
 	if r != nil {
-		host = r.Host
+		if h := strings.TrimSpace(r.Host); isSafeHostHeader(h) {
+			host = h
+		}
 	}
 	return fmt.Sprintf("%s://%s", scheme, host)
 }
@@ -883,7 +916,7 @@ func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clie
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
 		return
 	}
-	rec, ok := s.store.ConsumeRefreshToken(rawRefresh)
+	rec, ok := s.store.GetRefreshToken(rawRefresh)
 	if !ok || time.Now().After(rec.ExpiresAt) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid or expired")
 		return
@@ -910,7 +943,12 @@ func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clie
 		}
 		resource = reqRes
 	}
-	s.issueAndRespondTokens(w, client.ClientID, client.ClientName, rec.Scopes, resource)
+	consumed, ok := s.store.ConsumeRefreshToken(rawRefresh)
+	if !ok || time.Now().After(consumed.ExpiresAt) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid or expired")
+		return
+	}
+	s.issueAndRespondTokens(w, client.ClientID, client.ClientName, consumed.Scopes, resource)
 }
 
 func (s *Server) issueAndRespondTokens(w http.ResponseWriter, clientID, clientName string, scopes []string, resource string) {

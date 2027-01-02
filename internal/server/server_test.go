@@ -1514,3 +1514,12 @@ func runStreamableHTTPSSEProgressTest(t *testing.T, stateful bool) {
 		t.Fatalf("expected lossless SSE continuation output with both chunks, got %q", combined)
 	}
 }
+
+func TestLocalDashboardHasNoLegacyAtMeCopy(t *testing.T) {
+	if !strings.Contains(localDashboardHTML, "scan in Harmony Android") {
+		t.Fatalf("expected local dashboard QR caption to reference Harmony Android")
+	}
+	if strings.Contains(localDashboardHTML, "(@me)") {
+		t.Fatalf("local dashboard HTML still contains stale (@me) reference")
+	}
+}
