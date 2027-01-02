@@ -4,7 +4,7 @@
 
 # Harmony MCP (`harmony-mcp`)
 
-Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@mac`**, and **`@server`** — connecting privately over Wi-Fi LAN or Tailscale to **Harmony Android (`@me`)** or any MCP client (**Claude, Gemini, Cursor, Antigravity**).
+Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@mac`**, and **`@server`** — connecting privately over Wi-Fi LAN or Tailscale to **Harmony Android** or any MCP client (**Claude, Gemini, Cursor, Antigravity**).
 
 [![Go 1.27+](https://img.shields.io/badge/go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -13,16 +13,16 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
 
 </div>
 
-`harmony-mcp` (`v1.2.1`) is a single pure-Go (`CGO_ENABLED=0`) binary derived from MIT-licensed [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-pc-mcp) (see [NOTICE](NOTICE)). No Python, no Node.js, no Docker, and no third-party cloud relay required.
+`harmony-mcp` (`v1.2.2`) is a single pure-Go (`CGO_ENABLED=0`) binary derived from MIT-licensed [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-pc-mcp) (see [NOTICE](NOTICE)). No Python, no Node.js, no Docker, and no third-party cloud relay required.
 
 ## Harmony 4-Repo Ecosystem (Source of Truth)
 
 | Repository / Hub | Role | Release | License |
 | --- | --- | :---: | --- |
 | [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) | Bare-metal Hexagon `v81`/`v79`/`v85` DSP & ARM64 C11 6-pillar runtime (`q4-npu`, Image, OCR, Voice, Audio-Visual Video, Reflex) | [`v4.2.2`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.2) | Apache-2.0 |
-| [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) | **Harmony: Offline Private AI** Android app (`@me` client, live on Google Play Closed Testing + GitHub Sideload) | [`v4.2.2`](https://github.com/midhatn/harmony-android/releases/tag/v4.2.2) | Apache-2.0 |
+| [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android) | **Harmony: Offline Private AI** Android app (live on Google Play Closed Testing + GitHub Sideload) | [`v4.2.2`](https://github.com/midhatn/harmony-android/releases/tag/v4.2.2) | Apache-2.0 |
 | [`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4) | 3-Option `.q4*` model hub (`core/`, `voice/`, `image/`), `manifest.json` & `manifests/SHA256SUMS.json` (Hugging Face Hub) | `v4.1.0` *(used by `v4.2.2`)* | Apache-2.0 / MIT / BSD-2-Clause / CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0 |
-| [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) *(this repo)* | Zero-cloud pure-Go computer-use server & universal `stdio` MCP Hub (`@pc` / `@mac` / `@server`) | [`v1.2.1`](https://github.com/midhatn/harmony_mcp/releases/tag/v1.2.1) | MIT |
+| [`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp) *(this repo)* | Zero-cloud pure-Go computer-use server & universal `stdio` MCP Hub (`@pc` / `@mac` / `@server`) | [`v1.2.2`](https://github.com/midhatn/harmony_mcp/releases/tag/v1.2.2) | MIT |
 
 ## What makes Harmony MCP different
 
@@ -58,17 +58,17 @@ Zero-cloud computer-use server and universal `stdio` MCP Hub for **`@pc`**, **`@
 
 ---
 
-## Prebuilt Releases (`v1.2.1`)
+## Prebuilt Releases (`v1.2.2`)
 
-Download prebuilt zero-CGo binaries (each archive bundles `harmony-mcp`, `README.md`, `LICENSE`, `NOTICE`, and `config.example.yaml`) and `checksums.txt` from [**GitHub Releases (`v1.2.1`)**](https://github.com/midhatn/harmony_mcp/releases/latest):
+Download prebuilt zero-CGo binaries (each archive bundles `harmony-mcp`, `README.md`, `LICENSE`, `NOTICE`, and `config.example.yaml`) and `checksums.txt` from [**GitHub Releases (`v1.2.2`)**](https://github.com/midhatn/harmony_mcp/releases/latest):
 
 | Platform | Archive |
 | --- | --- |
-| Windows (`amd64`) | `harmony-mcp_1.2.1_windows_amd64.zip` |
-| Linux (`amd64`) | `harmony-mcp_1.2.1_linux_amd64.tar.gz` |
-| Linux (`arm64`) | `harmony-mcp_1.2.1_linux_arm64.tar.gz` |
-| macOS Intel (`darwin/amd64`) | `harmony-mcp_1.2.1_darwin_amd64.tar.gz` |
-| macOS Apple Silicon (`darwin/arm64`) | `harmony-mcp_1.2.1_darwin_arm64.tar.gz` |
+| Windows (`amd64`) | `harmony-mcp_1.2.2_windows_amd64.zip` |
+| Linux (`amd64`) | `harmony-mcp_1.2.2_linux_amd64.tar.gz` |
+| Linux (`arm64`) | `harmony-mcp_1.2.2_linux_arm64.tar.gz` |
+| macOS Intel (`darwin/amd64`) | `harmony-mcp_1.2.2_darwin_amd64.tar.gz` |
+| macOS Apple Silicon (`darwin/arm64`) | `harmony-mcp_1.2.2_darwin_arm64.tar.gz` |
 
 Verify downloaded archives against `checksums.txt`:
 
@@ -78,8 +78,8 @@ sha256sum -c --ignore-missing checksums.txt
 
 ```powershell
 # PowerShell verification against checksums.txt
-$expected = (Select-String -Path checksums.txt -Pattern 'harmony-mcp_1.2.1_windows_amd64.zip').Line.Split()[0]
-(Get-FileHash .\harmony-mcp_1.2.1_windows_amd64.zip -Algorithm SHA256).Hash.ToLower() -eq $expected.ToLower()
+$expected = (Select-String -Path checksums.txt -Pattern 'harmony-mcp_1.2.2_windows_amd64.zip').Line.Split()[0]
+(Get-FileHash .\harmony-mcp_1.2.2_windows_amd64.zip -Algorithm SHA256).Hash.ToLower() -eq $expected.ToLower()
 ```
 
 ---
@@ -94,7 +94,7 @@ Requires Go 1.27+ (`CGO_ENABLED=0`, zero CGo):
 git clone https://github.com/midhatn/harmony_mcp.git
 cd harmony_mcp
 $env:CGO_ENABLED = "0"
-go build -trimpath -ldflags="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.2.1" -o bin\harmony-mcp.exe .\cmd\harmony-mcp
+go build -trimpath -ldflags="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.2.2" -o bin\harmony-mcp.exe .\cmd\harmony-mcp
 ```
 
 Linux / macOS (native or cross-compiled across all 5 release targets):
@@ -102,7 +102,7 @@ Linux / macOS (native or cross-compiled across all 5 release targets):
 ```bash
 git clone https://github.com/midhatn/harmony_mcp.git
 cd harmony_mcp
-LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.2.1"
+LDFLAGS="-s -w -buildid= -X github.com/midhatn/harmony_mcp/internal/server.Version=1.2.2"
 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o bin/harmony-mcp ./cmd/harmony-mcp
 
 # Optional 5-target cross-compile matrix:
@@ -126,7 +126,7 @@ go test -v -race -count=1 ./...
 .\bin\harmony-mcp.exe start --lan --tray
 ```
 
-Use `--tls` to enable self-signed ECDSA P-256 HTTPS + `cert_sha256` TOFU QR without mDNS, or `--tls-ephemeral` for an in-memory certificate that is never written to disk. Scan the printed terminal QR code (or open `https://127.0.0.1:8765/ui` for the SVG QR) in **Harmony Android (`@me`)** to pin `cert_sha256` and pair in one tap.
+Use `--tls` to enable self-signed ECDSA P-256 HTTPS + `cert_sha256` TOFU QR without mDNS, or `--tls-ephemeral` for an in-memory certificate that is never written to disk. Scan the printed terminal QR code (or open `https://127.0.0.1:8765/ui` for the SVG QR) in **Harmony Android** to pin `cert_sha256` and pair in one tap.
 
 ### 3. Private Tailscale Serve (zero public exposure)
 
