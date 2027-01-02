@@ -57,7 +57,7 @@ Sibling repositories in the Harmony 4-Repo Ecosystem:
   - Harmony: Offline Private AI Android Client (Apache-2.0):
       https://github.com/midhatn/harmony-android
   - Official v5.0 Quantized Model Hub & Manifests (Apache-2.0 / MIT /
-    BSD-2-Clause / BSD-3-Clause / CC BY 3.0 / SIL OFL 1.1):
+    BSD-2-Clause / BSD-3-Clause / CC BY 3.0):
       https://huggingface.co/MidhatN/Harmony-v5
   - Immutable Legacy v4 Model Hub (read-only compatibility for Harmony v4.x):
       https://huggingface.co/MidhatN/Harmony-v4
