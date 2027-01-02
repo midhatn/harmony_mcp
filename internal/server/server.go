@@ -771,7 +771,7 @@ const localDashboardHTML = `<!doctype html>
   <div class="top-grid">
     <div class="qr-box">
       <img id="qrImg" src="/api/qr.svg" alt="Harmony Pairing QR">
-      <div class="qr-cap">scan in Harmony (@me)</div>
+      <div class="qr-cap">scan in Harmony Android</div>
     </div>
     <dl>
       <dt>endpoint</dt>
