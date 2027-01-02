@@ -52,12 +52,12 @@ Third-Party Data Attribution:
       Licensed under Creative Commons Attribution 3.0 (CC BY 3.0).
 
 Sibling repositories in the Harmony 4-Repo Ecosystem:
-  - Bare-metal Hexagon v81/v79/v85 DSP & ARM64 C11 Engine (Apache-2.0):
+  - Bare-metal Hexagon v85/v81/v79 DSP & ARM64/Adreno C11 Engine (Apache-2.0):
       https://github.com/midhatn/harmony-hexagon-v81
   - Harmony: Offline Private AI Android Client (Apache-2.0):
       https://github.com/midhatn/harmony-android
-  - Official v4 Quantized Model Hub & Manifests (Apache-2.0 / MIT / BSD-2-Clause /
-    CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0):
+  - Official v5.0 Quantized Model Hub & Manifests (Apache-2.0 / MIT /
+    BSD-2-Clause / BSD-3-Clause / CC BY 3.0 / SIL OFL 1.1):
+      https://huggingface.co/MidhatN/Harmony-v5
+  - Immutable Legacy v4 Model Hub (read-only compatibility for Harmony v4.x):
       https://huggingface.co/MidhatN/Harmony-v4
-  - Legacy v3 Quantized Model Hub (Apache-2.0 / MIT / AudarAI Open License v1.0):
-      https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81
